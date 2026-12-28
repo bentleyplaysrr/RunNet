@@ -1,23 +1,10 @@
 package main
 
-// Voice server: two protocols share this one UDP port, discriminated by
-// packet format (see handleTachyon):
+// Voice server: two protocols share this one UDP port (see handle):
 //
-//  1. Custom Hello/Voice protocol for our own clients (below): a small
-//     UDP forwarder. The server never decodes audio; clients send Opus
-//     frames tagged with a room string and the server stamps the sender
-//     identity on and forwards them to the other peers in that room.
-//  2. Stock-client Tachyon path: LiteNetLib handshake + Netcode approval
-//     + Dissonance protocol (dissonance.go). Room grouping there comes
-//     from the Dissonance room names clients claim in their own
-//     ClientState/DeltaChannelState packets — the Tachyon/Netcode
-//     handshake carries no instance identifier this server routes by
-//     (in a real deployment each instance gets its own Tachyon server
-//     process via matchmaking; here one process serves all instances
-//     assigned to it, with broadcast fallback when rooms are unknown).
-//
-// Everything else (capture, encode, jitter buffer, playback, speaking
-// detection) lives on the clients.
+//  1. Custom Hello/Voice protocol for our own clients (below).
+//  2. Tachyon for the stock 2025 client: tachyon.go (LiteNetLib transport and
+//     sessions), netcode.go (NGO handshake), dissonance.go (voice relay).
 //
 // Wire format (all integers little-endian). First byte is the packet type:
 //
@@ -36,19 +23,6 @@ package main
 // string chosen by the client ("instance:<roomInstanceId>" for in-room
 // voice, "chat:<chatThreadId>" for party calls); the server groups peers
 // by exact string match.
-//
-// The same UDP port also answers the stock client's Tachyon handshake
-// (LiteNetLib ConnectRequest -> ConnectAccept, plaintext mode trailer
-// 0x11; see handleTachyon). Tachyon/Netcode/Dissonance auth is
-// accept-anyone FOR NOW: no JWT or token is checked on the UDP path at
-// any layer (login JWTs only gate the HTTP API and the custom protocol
-// above), and accepting the handshake is what lets room load proceed.
-// This is temporary until proper Tachyon authentication is figured out
-// (the real encrypted path needs the server private key matching the
-// public key hard-coded in the client, or a patched client); until
-// then anyone who can reach the UDP port can join voice under any
-// claimed identity. Packets are discriminated by the 0x11 trailer plus
-// the LiteNetLib property byte and Syn magic (u32 == 13 at offset 1).
 //
 // Configuration comes from static/voice.json (see voice.example.json).
 // Absent or enabled:false means no voice server; connection-info then
@@ -189,42 +163,9 @@ type voiceServer struct {
 	nextSession uint32
 	closeOnce   sync.Once
 
-	// Tachyon (LiteNetLib) peers, keyed by addr.String(). Separate from
-	// the forwarder peers above: a stock client uses Tachyon, our own
-	// clients use the Hello/Voice protocol.
-	tachyonMu      sync.Mutex
-	tachyonPeers   map[string]*tachyonPeer
-	nextTachyonID  int32
-	tachyonTraffic int // packets seen after handshake (for logging/tests)
-
-	// Dissonance-layer server state (see dissonance.go), guarded by tachyonMu.
-	dissSessionID uint32
-	dissNextID    uint16
-}
-
-type tachyonPeer struct {
-	addr         *net.UDPAddr
-	connectionID int64
-	peerID       int32 // server-assigned, sent in ConnectAccept
-	sessionByte  byte  // bits 5-6 session/generation byte; 0 for first connection
-	lastSeen     time.Time
-
-	// LiteNetLib reliable-channel state (channel 0).
-	nextSeq          uint16
-	nextFragID       uint16
-	frags            map[uint16]*fragAssembly
-	approved         bool
-	approvedPackets  [][]byte // cached ConnectionApproved packets (verbatim resend)
-	approvedReqIndex int      // client's ConnectionRequestMessage index (from its version list)
-	msgVersions      []msgVersion
-
-	// Dissonance-layer state (see dissonance.go), guarded by tachyonMu.
-	dissID        uint16 // server-assigned Dissonance client id (0 = unassigned)
-	dissName      string
-	dissCodec     [9]byte
-	dissHasCodec  bool
-	dissRooms     map[string]bool
-	dissAnnounced bool
+	// Stock-client Tachyon state (tachyon.go), guarded by tachyonMu.
+	tachyonMu sync.Mutex
+	tachyon   tachyonState
 }
 
 func startVoiceServer(cfg voiceConfig) (*voiceServer, error) {
@@ -239,20 +180,24 @@ func startVoiceServer(cfg voiceConfig) (*voiceServer, error) {
 		return nil, err
 	}
 	s := &voiceServer{
-		cfg:          cfg,
-		conn:         conn,
-		addr:         conn.LocalAddr().(*net.UDPAddr),
-		peers:        map[string]*voicePeer{},
-		byRoom:       map[string]map[uint32]*voicePeer{},
-		tachyonPeers: map[string]*tachyonPeer{},
+		cfg:     cfg,
+		conn:    conn,
+		addr:    conn.LocalAddr().(*net.UDPAddr),
+		peers:   map[string]*voicePeer{},
+		byRoom:  map[string]map[uint32]*voicePeer{},
+		tachyon: newTachyonState(),
 	}
 	go s.serve()
 	go s.sweepLoop()
+	go s.tachyonLoop()
 	return s, nil
 }
 
 func (s *voiceServer) Close() {
-	s.closeOnce.Do(func() { _ = s.conn.Close() })
+	s.closeOnce.Do(func() {
+		close(s.tachyon.done)
+		_ = s.conn.Close()
+	})
 }
 
 func (s *voiceServer) serve() {
@@ -268,11 +213,11 @@ func (s *voiceServer) serve() {
 			}
 			continue
 		}
-		// Copy: the buffer is reused on the next read, and handlers may
-		// forward from goroutines.
+		// Handled in arrival order: a goroutine per packet would reorder
+		// LiteNetLib and voice traffic.
 		packet := make([]byte, n)
 		copy(packet, buf[:n])
-		go s.handle(addr, packet)
+		s.handle(addr, packet)
 	}
 }
 
@@ -290,22 +235,16 @@ func (s *voiceServer) sweepLoop() {
 		}
 		s.mu.Unlock()
 
-		s.tachyonMu.Lock()
-		var dissOuts []dissOutbound
-		for key, peer := range s.tachyonPeers {
-			if peer.lastSeen.Before(cutoff) {
-				delete(s.tachyonPeers, key)
-				dissOuts = append(dissOuts, s.dissPeerRemovedLocked(peer)...)
-				fmt.Printf("[tachyon] %s peer %d (conn %d) timed out\n", s.cfg.ServerName, peer.peerID, peer.connectionID)
-			}
-		}
-		s.tachyonMu.Unlock()
-		s.writeOutbound(dissOuts)
 	}
 }
 
 func (s *voiceServer) handle(addr *net.UDPAddr, packet []byte) {
-	if s.handleTachyon(addr, packet) {
+	s.mu.Lock()
+	_, custom := s.peers[addr.String()]
+	s.mu.Unlock()
+	// LiteNetLib property numbers overlap our packet types, so a joined
+	// custom client is never treated as Tachyon.
+	if !custom && s.handleTachyon(addr, packet) {
 		return
 	}
 	if s.cfg.LogPackets {
@@ -351,151 +290,6 @@ func readLenPrefixed(b []byte, off int) (string, int, bool) {
 		return "", 0, false
 	}
 	return string(b[off : off+n]), off + n, true
-}
-
-// --- Tachyon/LiteNetLib handshake (stock client) ---
-//
-// LiteNetLib fork wire notes (from ISIL): header byte = property (bits 0-4)
-// | session byte (bits 5-6) | fragmented (bit 7). Properties: 1 Channeled,
-// 2 Ack, 3 Ping, 4 Pong, 5 ConnectRequest (Syn), 6 ConnectAccept (SynAck),
-// 7 Disconnect. Plaintext packets end with a 0x11 trailer appended by the
-// encryption provider when no key is set (encrypted mode appends nonce +
-// 0x2A instead; we never set a key, and the RecRoomClientEncryptLayer
-// above this transport is a separate concern handled at the Netcode
-// layer). Syn layout: [hdr][magic u32=13][connectionId i64 ticks]
-// [clientPeerId i32][addrLen u8][sockaddr][connectKey string]. SynAck:
-// [hdr=6][connectionId i64 echo][session byte][0][serverPeerId i32] + 0x11.
-// Auth is accept-anyone by design here (see file header).
-
-const (
-	tachyonPropChanneled      = 1
-	tachyonPropAck            = 2
-	tachyonPropPing           = 3
-	tachyonPropPong           = 4
-	tachyonPropConnectRequest = 5
-	tachyonPropConnectAccept  = 6
-	tachyonPropDisconnect     = 7
-	tachyonPlaintextTrailer   = 0x11
-	tachyonSynMagic           = 13
-)
-
-// handleTachyon consumes LiteNetLib packets. Returns false when the
-// packet is not Tachyon (let the Hello/Voice protocol see it).
-func (s *voiceServer) handleTachyon(addr *net.UDPAddr, packet []byte) bool {
-	if len(packet) < 2 || packet[len(packet)-1] != tachyonPlaintextTrailer {
-		if s.cfg.LogPackets && len(packet) >= 1 && packet[0]&0x1F == tachyonPropChanneled {
-			fmt.Printf("[tachyon] %s channeled packet with bad trailer %02x len=%d first=%x\n", s.cfg.ServerName, packet[len(packet)-1], len(packet), packet[:min(len(packet), 24)])
-		}
-		return false
-	}
-	prop := packet[0] & 0x1F
-	body := packet[:len(packet)-1]
-
-	switch prop {
-	case tachyonPropConnectRequest:
-		if len(body) < 18 || binary.LittleEndian.Uint32(body[1:]) != tachyonSynMagic {
-			return false
-		}
-		connectionID := int64(binary.LittleEndian.Uint64(body[5:]))
-		s.tachyonSyn(addr, connectionID, packet[0]>>5&0x03)
-		return true
-	case tachyonPropPing:
-		s.tachyonMu.Lock()
-		peer := s.tachyonPeers[addr.String()]
-		s.tachyonMu.Unlock()
-		if peer == nil {
-			return false
-		}
-		peer.lastSeen = time.Now()
-		if len(body) >= 11 {
-			pong := make([]byte, 12)
-			pong[0] = tachyonPropPong | (packet[0] & 0x60)
-			copy(pong[1:], body[1:3]) // echo ping sequence
-			binary.LittleEndian.PutUint64(pong[3:], uint64(dotnetTicks(time.Now())))
-			pong[11] = tachyonPlaintextTrailer
-			_, _ = s.conn.WriteToUDP(pong, addr)
-		}
-		return true
-	case tachyonPropDisconnect:
-		s.tachyonMu.Lock()
-		var dissOuts []dissOutbound
-		if peer := s.tachyonPeers[addr.String()]; peer != nil {
-			delete(s.tachyonPeers, addr.String())
-			dissOuts = s.dissPeerRemovedLocked(peer)
-			fmt.Printf("[tachyon] %s peer %d (conn %d) disconnected\n", s.cfg.ServerName, peer.peerID, peer.connectionID)
-		}
-		s.tachyonMu.Unlock()
-		s.writeOutbound(dissOuts)
-		return true
-	case tachyonPropAck:
-		s.tachyonMu.Lock()
-		peer := s.tachyonPeers[addr.String()]
-		if peer != nil {
-			peer.lastSeen = time.Now()
-			s.tachyonTraffic++
-		}
-		s.tachyonMu.Unlock()
-		return peer != nil
-	case tachyonPropChanneled:
-		s.tachyonMu.Lock()
-		peer := s.tachyonPeers[addr.String()]
-		if peer != nil {
-			peer.lastSeen = time.Now()
-			s.tachyonTraffic++
-		}
-		s.tachyonMu.Unlock()
-		if peer == nil {
-			return false
-		}
-		if s.cfg.LogPackets {
-			n := len(packet)
-			if n > 64 {
-				n = 64
-			}
-			fmt.Printf("[tachyon] pkt from %s prop=%d len=%d first=%x\n", addr, prop, len(packet), packet[:n])
-		}
-		s.tachyonChanneledData(peer, body)
-		return true
-	}
-	return false
-}
-
-func (s *voiceServer) tachyonSyn(addr *net.UDPAddr, connectionID int64, sessionByte byte) {
-	key := addr.String()
-	s.tachyonMu.Lock()
-	peer := s.tachyonPeers[key]
-	isNew := peer == nil || peer.connectionID != connectionID
-	if isNew {
-		peer = &tachyonPeer{
-			addr:         addr,
-			connectionID: connectionID,
-			peerID:       s.nextTachyonID,
-			sessionByte:  sessionByte,
-			frags:        map[uint16]*fragAssembly{},
-		}
-		s.nextTachyonID++
-		s.tachyonPeers[key] = peer
-	}
-	peer.lastSeen = time.Now()
-	ackPeerID := peer.peerID
-	s.tachyonMu.Unlock()
-
-	ack := make([]byte, 16)
-	ack[0] = tachyonPropConnectAccept
-	binary.LittleEndian.PutUint64(ack[1:], uint64(connectionID))
-	ack[9] = sessionByte
-	ack[10] = 0
-	binary.LittleEndian.PutUint32(ack[11:], uint32(ackPeerID))
-	ack[15] = tachyonPlaintextTrailer
-	_, _ = s.conn.WriteToUDP(ack, addr)
-	if isNew {
-		fmt.Printf("[tachyon] %s peer %d connected from %s (conn %d)\n", s.cfg.ServerName, ackPeerID, addr, connectionID)
-	}
-}
-
-// dotnetTicks converts t to .NET DateTime ticks (100ns since 0001-01-01).
-func dotnetTicks(t time.Time) int64 {
-	return t.UnixNano()/100 + 621355968000000000
 }
 
 func (s *voiceServer) handleHello(addr *net.UDPAddr, packet []byte) {

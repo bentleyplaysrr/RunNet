@@ -1,46 +1,14 @@
 package main
 
-// Minimal Unity Netcode (MLAPI) client-handshake responder, enough for
-// the stock client's TachyonClient to complete NetworkManager.StartClient
-// against this fake server:
-//
-//   - Client sends (over LiteNetLib channeled/reliable, possibly
-//     fragmented) one MLAPI batch containing a ConnectionRequestMessage:
-//     version list, 8-byte config hash, connection data (the 1917-byte
-//     RSA-wrapped payload — ignored entirely, see below).
-//   - Server replies with one batch containing a ConnectionApprovedMessage:
-//     echo of the client's version list, OwnerClientId=1, NetworkTick=0,
-//     Payload="" (empty!).
-//
-// The empty payload is the accept-anyone trick: the client's
-// OnClientConnectedCallback handler (BAOFAOBLAMJ.CDJMICBEALM) checks
-// RecRoom_ConnectionInfo (= our Payload); empty means "no session-key
-// exchange", it completes the connect task immediately and the LiteNetLib
-// encrypt layer stays in plaintext mode (0x11 trailer) for the session.
-// Any non-empty payload would be RSA-decrypted with the client's
-// ephemeral key and fail — the real server's RSA private key is
-// unavailable (the public half is hard-coded in the client), so empty
-// is the only viable fake.
-//
-// No TimeSyncMessage is sent: it is server->client, unreliable, only
-// emitted when the (unknown to us) NetworkConfig.EnableTimeResync is on,
-// every TimeResyncInterval ticks (NetworkTimeSystem.OnTickSyncTime), and
-// the client merely adjusts its time offset on receipt — absence does
-// not disconnect it. Sending ticks at a guessed TickRate risks repeated
-// hard time-resets, so we deliberately omit it for now.
-//
-// Batch framing (NetworkMessageManager): 24-byte header
-//   u16 magic=4448, u16 pad, i32 batchSize(total), u64 XXHash64(payload,0),
-//   u16 count, 6 pad bytes; then per message: BitPacked uint32 typeIndex,
-//   BitPacked uint32 size, payload bytes. MessageType is an INDEX into
-//   the peer's message-handler table; we locate ConnectionApprovedMessage
-//   by XXHash32("Unity.Netcode.ConnectionApprovedMessage") within the
-//   version list the client itself sends in its ConnectionRequest.
+// NGO (Unity Netcode) wire codec as forked by the 2025 Rec Room client:
+// hashes, bit-packed integers, the 24-byte batch header and the two
+// handshake messages. Behaviour follows the MIT-licensed Tachyon server
+// (Copyright (c) 2026 djdevin), voice-only 2025 mode.
 
 import (
+	"bytes"
 	"encoding/binary"
-	"fmt"
-	"net"
+	"encoding/json"
 )
 
 // --- XXHash32/64 (seed 0), standard algorithm ---
@@ -344,323 +312,75 @@ func buildBatch(messages []mlapiMessage) []byte {
 	return batch
 }
 
-// buildApprovedBatch builds the MLAPI batch datagram containing one
-// ConnectionApprovedMessage with empty Payload.
-func buildApprovedBatch(versions []msgVersion, approvedIndex int, ownerClientID uint64) []byte {
-	var payload bitWriter
-	payload.writeInt32BP(int32(len(versions)))
-	for _, mv := range versions {
-		// Hash is fixed 4-byte LE (WriteUnmanaged), not BitPacked.
-		var hb [4]byte
-		binary.LittleEndian.PutUint32(hb[:], mv.hash)
-		payload.buf = append(payload.buf, hb[:]...)
-		payload.writeInt32BP(mv.version)
-	}
-	payload.writeUint64BP(ownerClientID)
-	payload.writeInt32BP(0)  // NetworkTick
-	payload.writeUint32BP(0) // Payload string: zero chars
-	return buildBatch([]mlapiMessage{{typeIdx: approvedIndex, payload: payload.buf}})
+// approvalJSON: "DR":"Carrot" is required by the client. KT (session key) is
+// deliberately omitted so the client stays on the plaintext (0x11) path.
+const approvalJSON = `{"DR":"Carrot"}`
+
+// buildApprovedBatch echoes the client's version header byte for byte, then
+// OwnerClientId, NetworkTick and the length-prefixed approval payload.
+func buildApprovedBatch(versionHeader []byte, approvedIndex int, ownerClientID uint64, tick int32) []byte {
+	w := bitWriter{buf: append([]byte(nil), versionHeader...)}
+	w.writeUint64BP(ownerClientID)
+	w.writeInt32BP(tick)
+	w.buf = binary.LittleEndian.AppendUint32(w.buf, uint32(len(approvalJSON)))
+	w.buf = append(w.buf, approvalJSON...)
+	return buildBatch([]mlapiMessage{{typeIdx: approvedIndex, payload: w.buf}})
 }
 
-// --- LiteNetLib channeled (reliable) handling + reassembly ---
-
-type fragAssembly struct {
-	total int
-	parts [][]byte
-	got   int
-}
-
-// tachyonChanneledData processes one LiteNetLib Channeled packet body
-// (trailer already stripped by the caller in handleTachyon via the
-// packet slice; here packet includes header byte). It reassembles
-// fragments, sends per-packet acks, and on a complete MLAPI batch
-// looks for a ConnectionRequest to approve.
-func (s *voiceServer) tachyonChanneledData(peer *tachyonPeer, packet []byte) {
-	// packet[0] header, [1:3] seq u16, [3] channel.
-	if len(packet) < 4 {
-		return
-	}
-	seq := binary.LittleEndian.Uint16(packet[1:])
-	fragmented := packet[0]&0x80 != 0
-	var data []byte
-	if !fragmented {
-		data = packet[4:]
-	} else {
-		if len(packet) < 10 {
-			return
-		}
-		fragID := binary.LittleEndian.Uint16(packet[4:])
-		fragPart := int(binary.LittleEndian.Uint16(packet[6:]))
-		fragTotal := int(binary.LittleEndian.Uint16(packet[8:]))
-		if fragTotal <= 0 || fragTotal > 1024 || fragPart < 0 || fragPart >= fragTotal {
-			if s.cfg.LogPackets {
-				fmt.Printf("[netcode] bad fragment header from %s: id=%d part=%d total=%d len=%d\n", peer.addr, fragID, fragPart, fragTotal, len(packet))
-			}
-			return
-		}
-		s.tachyonMu.Lock()
-		asm := peer.frags[fragID]
-		if asm == nil || asm.total != fragTotal {
-			asm = &fragAssembly{total: fragTotal, parts: make([][]byte, fragTotal)}
-			peer.frags[fragID] = asm
-		}
-		if asm.parts[fragPart] == nil {
-			part := make([]byte, len(packet)-10)
-			copy(part, packet[10:])
-			asm.parts[fragPart] = part
-			asm.got++
-		}
-		complete := asm.got == asm.total
-		if complete {
-			data = nil
-			for _, p := range asm.parts {
-				data = append(data, p...)
-			}
-			delete(peer.frags, fragID)
-		}
-		if s.cfg.LogPackets {
-			fmt.Printf("[netcode] fragment from %s: id=%d part=%d/%d got=%d complete=%v\n", peer.addr, fragID, fragPart, fragTotal, asm.got, complete)
-		}
-		s.tachyonMu.Unlock()
-		if !complete {
-			s.sendTachyonAck(peer, seq)
-			return
-		}
-	}
-	s.sendTachyonAck(peer, seq)
-	s.processMLAPIBatch(peer, data)
-}
-
-func (s *voiceServer) sendTachyonAck(peer *tachyonPeer, seq uint16) {
-	ack := make([]byte, 8)
-	ack[0] = tachyonPropAck | (peer.sessionByte << 5)
-	binary.LittleEndian.PutUint16(ack[1:], seq)
-	// bytes 3..6: ack mask = 0 (only the latest sequence is acked)
-	ack[7] = tachyonPlaintextTrailer
-	_, _ = s.conn.WriteToUDP(ack, peer.addr)
-}
-
-func (s *voiceServer) processMLAPIBatch(peer *tachyonPeer, datagram []byte) {
-	if len(datagram) < mlapiBatchHeaderLen {
-		if s.cfg.LogPackets {
-			fmt.Printf("[netcode] short datagram from %s len=%d first=%x\n", peer.addr, len(datagram), datagram[:min(len(datagram), 16)])
-		}
-		return
-	}
-	if binary.LittleEndian.Uint16(datagram[0:]) != mlapiBatchMagic {
-		if s.cfg.LogPackets {
-			fmt.Printf("[netcode] bad batch magic from %s: %04x len=%d first=%x\n", peer.addr, binary.LittleEndian.Uint16(datagram[0:]), len(datagram), datagram[:min(len(datagram), 32)])
-		}
-		return
-	}
-	if int32(binary.LittleEndian.Uint32(datagram[4:])) != int32(len(datagram)) {
-		if s.cfg.LogPackets {
-			fmt.Printf("[netcode] batch size mismatch from %s: field=%d actual=%d\n", peer.addr, binary.LittleEndian.Uint32(datagram[4:]), len(datagram))
-		}
-		return
-	}
-	payload := datagram[mlapiBatchHeaderLen:]
-	if xxHash64(payload, 0) != binary.LittleEndian.Uint64(datagram[8:]) {
-		if s.cfg.LogPackets {
-			fmt.Printf("[netcode] batch hash mismatch from %s (dropping)\n", peer.addr)
-		}
-		return
-	}
-	count := int(binary.LittleEndian.Uint16(datagram[16:]))
+// versionHeaderLen returns the byte length of the version list at the start
+// of a ConnectionRequest that parseConnectionRequest already accepted.
+func versionHeaderLen(payload []byte) int {
 	r := newBitReader(payload)
-	for i := 0; i < count; i++ {
+	count := r.readInt32BP()
+	for i := int32(0); i < count && r.ok; i++ {
+		r.pos += 4
+		r.readInt32BP()
+	}
+	return r.pos
+}
+
+// connectionAccountID pulls "AI" out of the Tachyon JSON in ConnectionData.
+// It locates the JSON instead of assuming an offset. "AI" is plaintext and
+// NOT authenticated: the token beside it is encrypted to a key we don't have.
+func connectionAccountID(payload []byte) string {
+	key := bytes.Index(payload, []byte(`"AI"`))
+	if key < 0 {
+		return ""
+	}
+	start := bytes.LastIndexByte(payload[:key], '{')
+	if start < 0 {
+		return ""
+	}
+	var data struct {
+		AI string `json:"AI"`
+	}
+	if json.NewDecoder(bytes.NewReader(payload[start:])).Decode(&data) != nil || len(data.AI) > 20 {
+		return ""
+	}
+	return data.AI
+}
+
+// parseBatch validates a batch and returns its messages.
+func parseBatch(data []byte) ([]mlapiMessage, bool) {
+	if len(data) < mlapiBatchHeaderLen ||
+		binary.LittleEndian.Uint16(data) != mlapiBatchMagic ||
+		binary.LittleEndian.Uint32(data[4:]) != uint32(len(data)) {
+		return nil, false
+	}
+	body := data[mlapiBatchHeaderLen:]
+	if xxHash64(body, 0) != binary.LittleEndian.Uint64(data[8:]) {
+		return nil, false
+	}
+	r := newBitReader(body)
+	var out []mlapiMessage
+	for i := int(binary.LittleEndian.Uint16(data[16:])); i > 0; i-- {
 		typeIdx := int(r.readUint32BP())
 		size := int(r.readUint32BP())
-		if !r.ok || size < 0 || r.pos+size > len(payload) {
-			return
+		if !r.ok || size < 0 || size > len(body)-r.pos {
+			return nil, false
 		}
-		msgPayload := payload[r.pos : r.pos+size]
+		out = append(out, mlapiMessage{typeIdx: typeIdx, payload: body[r.pos : r.pos+size]})
 		r.pos += size
-
-		s.tachyonMu.Lock()
-		already := peer.approved
-		reqIndex := peer.approvedReqIndex
-		s.tachyonMu.Unlock()
-		if already {
-			// A genuine ConnectionRequest retransmit (same type index
-			// as the original, parses as a request) gets the cached
-			// Approved resent. Dissonance NamedMessages are handled by
-			// the server-role protocol in dissonance.go; everything
-			// else is blind-relayed to the other approved peers.
-			if typeIdx == reqIndex {
-				if versions, ok := parseConnectionRequest(msgPayload); ok &&
-					versionIndexOf(versions, hashConnectionRequest) >= 0 &&
-					versionIndexOf(versions, hashConnectionApproved) >= 0 {
-					s.resendApproved(peer)
-					continue
-				}
-			}
-			if typeIdx >= 0 && typeIdx < len(peer.msgVersions) &&
-				peer.msgVersions[typeIdx].hash == hashNamedMessage &&
-				s.processNamedMessage(peer, msgPayload) {
-				continue
-			}
-			s.relayMLAPIMessage(peer, typeIdx, msgPayload)
-			continue
-		}
-
-		versions, ok := parseConnectionRequest(msgPayload)
-		if !ok {
-			if s.cfg.LogPackets {
-				fmt.Printf("[netcode] msg typeIdx=%d size=%d from %s is not a ConnectionRequest (first=%x)\n", typeIdx, size, peer.addr, msgPayload[:min(len(msgPayload), 24)])
-			}
-			continue
-		}
-		reqIdx := versionIndexOf(versions, hashConnectionRequest)
-		appIdx := versionIndexOf(versions, hashConnectionApproved)
-		if reqIdx < 0 || appIdx < 0 {
-			if s.cfg.LogPackets {
-				fmt.Printf("[netcode] ConnectionRequest-like msg from %s: versions=%d reqIdx=%d appIdx=%d (hashes not found)\n", peer.addr, len(versions), reqIdx, appIdx)
-			}
-			continue
-		}
-		// First approvable request: accept regardless of typeIdx (the
-		// version-list order is the client's own index assignment).
-		s.sendApproved(peer, versions, appIdx, reqIdx)
 	}
-}
-
-// resendApproved re-sends the cached ConnectionApproved packets verbatim
-// (same sequence numbers; LiteNetLib retransmit semantics).
-func (s *voiceServer) resendApproved(peer *tachyonPeer) {
-	s.tachyonMu.Lock()
-	packets := peer.approvedPackets
-	s.tachyonMu.Unlock()
-	for _, p := range packets {
-		_, _ = s.conn.WriteToUDP(p, peer.addr)
-	}
-}
-
-// tachyonChanneledPackets wraps data (a full MLAPI batch) in LiteNetLib
-// Channeled packet(s) on channel 0, fragmenting when the body does not
-// fit comfortably in one UDP packet. The echoed version list in an
-// Approved reply is ~6 bytes per registered message type and can exceed
-// the MTU for a client with many message types; the client reassembles
-// fragments by fragID (same layout tachyonChanneledData parses). Each
-// fragment gets its own sequence number, like the real transport.
-func tachyonChanneledPackets(peer *tachyonPeer, data []byte) [][]byte {
-	const maxChanneledData = 1024
-	if len(data) <= maxChanneledData {
-		packet := make([]byte, 0, 4+len(data)+1)
-		hdr := make([]byte, 4)
-		hdr[0] = tachyonPropChanneled | (peer.sessionByte << 5)
-		binary.LittleEndian.PutUint16(hdr[1:], peer.nextSeq)
-		peer.nextSeq++
-		// hdr[3] = channel 0
-		packet = append(packet, hdr...)
-		packet = append(packet, data...)
-		packet = append(packet, tachyonPlaintextTrailer)
-		return [][]byte{packet}
-	}
-	total := (len(data) + maxChanneledData - 1) / maxChanneledData
-	fragID := peer.nextFragID
-	peer.nextFragID++
-	packets := make([][]byte, 0, total)
-	for part := 0; part < total; part++ {
-		start := part * maxChanneledData
-		end := start + maxChanneledData
-		if end > len(data) {
-			end = len(data)
-		}
-		packet := make([]byte, 0, 10+(end-start)+1)
-		hdr := make([]byte, 10)
-		hdr[0] = tachyonPropChanneled | 0x80 | (peer.sessionByte << 5) // fragmented
-		binary.LittleEndian.PutUint16(hdr[1:], peer.nextSeq)
-		peer.nextSeq++
-		// hdr[3] = channel 0
-		binary.LittleEndian.PutUint16(hdr[4:], fragID)
-		binary.LittleEndian.PutUint16(hdr[6:], uint16(part))
-		binary.LittleEndian.PutUint16(hdr[8:], uint16(total))
-		packet = append(packet, hdr...)
-		packet = append(packet, data[start:end]...)
-		packet = append(packet, tachyonPlaintextTrailer)
-		packets = append(packets, packet)
-	}
-	return packets
-}
-
-// relayMLAPIMessage forwards one MLAPI message from an approved peer to
-// every other approved peer. Message indices are translated by type hash
-// through each recipient's own version list (clients may register types
-// in different orders). This is the fallback path for message types the
-// Dissonance layer in dissonance.go does not parse; DissonanceToServer
-// NamedMessages are retagged to DissonanceToClient here. Grouping is
-// currently "all approved peers on this server" (see dissonance.go for
-// per-room voice grouping).
-func (s *voiceServer) relayMLAPIMessage(from *tachyonPeer, typeIdx int, payload []byte) {
-	if typeIdx < 0 || typeIdx >= len(from.msgVersions) {
-		if s.cfg.LogPackets {
-			fmt.Printf("[netcode] relay: typeIdx=%d out of range for peer %d (versions=%d)\n", typeIdx, from.peerID, len(from.msgVersions))
-		}
-		return
-	}
-	hash := from.msgVersions[typeIdx].hash
-	if hash == hashNamedMessage && len(payload) >= 2 &&
-		binary.LittleEndian.Uint16(payload[0:]) == namedDissonanceToServer {
-		// Blind-relayed NamedMessages must be retagged
-		// DissonanceToClient or recipients' handlers (registered
-		// for type 2) will never fire.
-		cp := append([]byte(nil), payload...)
-		binary.LittleEndian.PutUint16(cp[0:], namedDissonanceToClient)
-		payload = cp
-	}
-
-	type outbound struct {
-		addr    *net.UDPAddr
-		packets [][]byte
-	}
-	s.tachyonMu.Lock()
-	var outs []outbound
-	for _, target := range s.tachyonPeers {
-		if target == from || !target.approved {
-			continue
-		}
-		idx := versionIndexOf(target.msgVersions, hash)
-		if idx < 0 {
-			continue
-		}
-		batch := buildBatch([]mlapiMessage{{typeIdx: idx, payload: payload}})
-		outs = append(outs, outbound{addr: target.addr, packets: tachyonChanneledPackets(target, batch)})
-	}
-	s.tachyonMu.Unlock()
-
-	for _, out := range outs {
-		for _, p := range out.packets {
-			_, _ = s.conn.WriteToUDP(p, out.addr)
-		}
-	}
-	if s.cfg.LogPackets {
-		fmt.Printf("[netcode] relay typeIdx=%d hash=%08x size=%d from peer %d -> %d peer(s) first=%x\n", typeIdx, hash, len(payload), from.peerID, len(outs), payload[:min(len(payload), 32)])
-	}
-}
-
-func (s *voiceServer) sendApproved(peer *tachyonPeer, versions []msgVersion, approvedIndex, reqIndex int) {
-	ownerClientID := uint64(peer.peerID) + 1 // server is clientId 0; peers get 1,2,... in connect order
-	batch := buildApprovedBatch(versions, approvedIndex, ownerClientID)
-
-	s.tachyonMu.Lock()
-	if peer.approved {
-		packets := peer.approvedPackets
-		s.tachyonMu.Unlock()
-		for _, p := range packets {
-			_, _ = s.conn.WriteToUDP(p, peer.addr)
-		}
-		return
-	}
-	packets := tachyonChanneledPackets(peer, batch)
-	peer.approvedPackets = packets
-	peer.approvedReqIndex = reqIndex
-	peer.msgVersions = versions
-	peer.approved = true
-	s.tachyonMu.Unlock()
-
-	for _, p := range packets {
-		_, _ = s.conn.WriteToUDP(p, peer.addr)
-	}
-	fmt.Printf("[netcode] %s approved tachyon peer %d (conn %d, ownerClientId=%d, %d packet(s))\n", s.cfg.ServerName, peer.peerID, peer.connectionID, ownerClientID, len(packets))
+	return out, true
 }
