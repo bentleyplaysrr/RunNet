@@ -129,7 +129,8 @@ plain isoformat (IsoZ).
 - Progression: `GetProgression(id) Obj`, `GetProgressions([]int) []Obj`,
   `XpEarnedToday(id) int`, `AddXP(id, amount) (Obj, int)` (progression,
   levelsGained), `ApplyLevelUps(level, xp) (int, int)`, `LevelRequiredXP`,
-  `MaxLevel`, `DefaultProgression(id)`
+  `MaxLevel`, `DefaultProgression(id)` (level cap comes from
+  `static/levels.json`: `cap` false by default, `defaultCap` 50)
 - Profanity: `ProfanityIsPure(text string, preRemove bool) bool`,
   `ProfanitySanitize(text, replacement string, preRemove bool) string`,
   `ProfanityStripBlocked(s) string`

@@ -1,6 +1,9 @@
 package main
 
-import "sync"
+import (
+	"encoding/json"
+	"sync"
+)
 
 // Mirrors progression.py: one JSON record per account under
 // api_progression. XP is progress into the current level; levelling up
@@ -22,18 +25,51 @@ var LevelRequiredXP = []int{
 }
 
 // MaxLevel is len(LevelRequiredXP)-1 (a const cannot be len() of a var
-// slice, so the value is spelled out).
+// slice, so the value is spelled out). It is the default cap from
+// static/levels.json (defaultCap).
 const MaxLevel = 50
+
+// levelsConfig mirrors static/levels.json. cap=false (the default) lets
+// levels go past defaultCap; cap=true stops levelling at defaultCap.
+// Levels past the end of LevelRequiredXP cost the last listed value.
+type levelsConfig struct {
+	Cap        bool `json:"cap"`
+	DefaultCap int  `json:"defaultCap"`
+}
+
+// loadLevelsConfig reads static/levels.json on every call. Missing or
+// malformed files fall back to cap=false, defaultCap=50.
+func loadLevelsConfig() (capEnabled bool, capLevel int) {
+	capEnabled = false
+	capLevel = MaxLevel
+	raw, ok := ReadStatic("levels.json")
+	if !ok || len(raw) == 0 {
+		return capEnabled, capLevel
+	}
+	var cfg levelsConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return capEnabled, capLevel
+	}
+	if cfg.DefaultCap > 0 {
+		capLevel = cfg.DefaultCap
+	}
+	return cfg.Cap, capLevel
+}
 
 var progLock sync.Mutex
 
 // ApplyLevelUps mirrors apply_level_ups: spend XP on levels; the
-// remainder is progress into the next one.
+// remainder is progress into the next one. The cap comes from
+// static/levels.json and is off by default.
 func ApplyLevelUps(level, xp int) (int, int) {
+	capEnabled, capLevel := loadLevelsConfig()
 	current := max(1, level)
 	remaining := max(0, xp)
-	for current < MaxLevel {
-		cost := 0
+	for {
+		if capEnabled && current >= capLevel {
+			break
+		}
+		cost := LevelRequiredXP[len(LevelRequiredXP)-1]
 		if current < len(LevelRequiredXP) {
 			cost = LevelRequiredXP[current]
 		}
