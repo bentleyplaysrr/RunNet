@@ -166,14 +166,19 @@ func cdnQuoteSafeEmpty(s string) string {
 func cdnR2BaseURL() string {
 	base, present := os.LookupEnv("R2_BASE_URL")
 	if !present {
-		base = "https://r2.rec.run"
+		base = "https://r2-cdn.recflare.net"
 	}
 	return strings.TrimRight(base, "/")
 }
 
+// cdnR2AssetURL keeps the full key path so /cdn/avatar/<x> maps to
+// <base>/avatar/<x> and /cdn/avatar/quest/<x> maps to <base>/avatar/quest/<x>.
 func cdnR2AssetURL(key string) string {
-	name := cdnLastSegment(key)
-	return cdnR2BaseURL() + "/" + cdnQuoteSafeEmpty(name)
+	parts := strings.Split(key, "/")
+	for i, part := range parts {
+		parts[i] = cdnQuoteSafeEmpty(part)
+	}
+	return cdnR2BaseURL() + "/" + strings.Join(parts, "/")
 }
 
 func cdnWriteBlobSafe(category string, key string, payload []byte) (ok bool) {
