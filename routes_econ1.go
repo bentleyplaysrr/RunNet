@@ -1384,8 +1384,40 @@ func econHPostApiAvatarV1LockeditemsBulk(c *Ctx) {
 	c.OK(filtered)
 }
 
+var (
+	econDefaultAvatarOnce sync.Once
+	econDefaultAvatarList []any
+)
+
+// econDefaultAvatarItems returns the default-unlocked avatar items, excluding
+// any item that is sold for a non-zero price in a storefront.
+func econDefaultAvatarItems() []any {
+	econDefaultAvatarOnce.Do(func() {
+		sold := StoreSoldAvatarDescs()
+		raw := econStaticJson("default-avatar-items.json", []any{})
+		list, isList := raw.([]any)
+		if !isList {
+			list = []any{}
+		}
+		filtered := make([]any, 0, len(list))
+		for _, item := range list {
+			o := AsObj(item)
+			if o == nil {
+				continue
+			}
+			desc, _ := o["AvatarItemDesc"].(string)
+			if desc != "" && sold[desc] {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		econDefaultAvatarList = filtered
+	})
+	return econDefaultAvatarList
+}
+
 func econHGetApiAvatarV1Defaultunlocked(c *Ctx) {
-	c.OK(econShape("getApiAvatarV1Defaultunlocked", econStaticJson("default-avatar-items.json", []any{})))
+	c.OK(econShape("getApiAvatarV1Defaultunlocked", econDefaultAvatarItems()))
 }
 
 func econHGetApiAvatarV1Defaultbaseavataritems(c *Ctx) {
@@ -1417,11 +1449,7 @@ func econHGetApiAvatarV4Items(c *Ctx) {
 		dj := econText(econOrValue(owned[j]["AvatarItemDesc"], owned[j]["ItemId"]))
 		return di < dj
 	})
-	defaults := econStaticJson("default-avatar-items.json", []any{})
-	defaultList, isList := econListOf(defaults)
-	if !isList {
-		defaultList = []any{}
-	}
+	defaultList := econDefaultAvatarItems()
 	items := make([]any, 0, len(owned)+len(defaultList))
 	for _, item := range owned {
 		items = append(items, econAvatarItemV4(item))

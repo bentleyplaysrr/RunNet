@@ -484,6 +484,56 @@ func store_customTicketCurrencies() map[string]Obj {
 	return other
 }
 
+var (
+	storeSoldAvatarOnce  sync.Once
+	storeSoldAvatarDescs map[string]bool
+)
+
+// StoreSoldAvatarDescs returns the AvatarItemDesc values sold for a non-zero
+// price in any served storefront. Default avatar items must not include these.
+func StoreSoldAvatarDescs() map[string]bool {
+	storeSoldAvatarOnce.Do(func() {
+		sold := map[string]bool{}
+		for _, path := range StaticGlobJSON("storefronts") {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			v, err := DecodeJSONBytes(data)
+			if err != nil {
+				continue
+			}
+			catalog := AsObj(v)
+			if catalog == nil {
+				continue
+			}
+			for _, raw := range AsArr(catalog["StoreItems"]) {
+				item := AsObj(raw)
+				if item == nil {
+					continue
+				}
+				drop := AsObj(item["GiftDrop"])
+				if drop == nil {
+					continue
+				}
+				desc, ok := drop["AvatarItemDesc"].(string)
+				if !ok || desc == "" {
+					continue
+				}
+				for _, p := range AsArr(item["Prices"]) {
+					po := AsObj(p)
+					if po != nil && store_int(po["Price"], 0) > 0 {
+						sold[desc] = true
+						break
+					}
+				}
+			}
+		}
+		storeSoldAvatarDescs = sold
+	})
+	return storeSoldAvatarDescs
+}
+
 func store_prefixThumbnail(name any) any {
 	s, ok := name.(string)
 	if !ok || s == "" {
