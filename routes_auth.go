@@ -1523,23 +1523,6 @@ func authsvcConnectToken(form url.Values, c *Ctx) (int, Obj) {
 			}
 		}
 
-		if hasVerified {
-			links := authsvcVisibleLinks(authsvcFindLinksForPlatformID(vPlatform, true, vPID), vPlatform, true, deviceID)
-			existing := authsvcPrimaryLink(links)
-			if existing != nil {
-				existingAccount := authsvcReadAccount(AsInt(existing["accountId"], 0))
-				if existingAccount != nil {
-					existingAuth := authsvcAuthAccount(AsInt(existing["accountId"], 0))
-					authsvcLinkPlatform(existingAuth, vPlatform, vPID, deviceID)
-					if deviceID != "" {
-						authsvcAppendDeviceID(existingAuth, deviceID)
-					}
-					authsvcSaveAuthAccount(existingAuth)
-					return authsvcIssueTokens(existingAccount, authsvcIntPtr(vPlatform), authsvcStrPtr(vPID), ver, nil)
-				}
-			}
-		}
-
 		if status, body, hasErr := authsvcSignupCapError(vPlatform, vPID, hasVerified, deviceID, authsvcClientIP(c)); hasErr {
 			return status, body
 		}
