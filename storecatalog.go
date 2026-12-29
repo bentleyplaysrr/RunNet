@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,10 +171,14 @@ func store_tokenPrice(listing Obj) int {
 	return 0
 }
 
-// StoreEntries returns every priced catalog row, projected once and cached.
+// StoreEntries returns every catalog row from the served 2025 store,
+// projected once and cached, mirroring recflare's catalog load: avatar items,
+// skins, consumables (first listing only) and custom avatar items, skipping
+// loot boxes, token bundles and unknown rows.
 func StoreEntries() []Obj {
 	storeEntriesOnce.Do(func() {
 		result := []Obj{}
+		seen := map[string]bool{}
 		if raw, ok := ReadStatic(storeCatalogAsset); ok && len(raw) > 0 {
 			if v, err := DecodeJSONBytes(raw); err == nil {
 				if catalog, isObj := v.(Obj); isObj {
@@ -187,17 +192,33 @@ func StoreEntries() []Obj {
 							if !isInt {
 								continue
 							}
-							prices := AsArr(listing["Prices"])
-							if prices == nil || len(prices) == 0 {
-								continue
-							}
 							gift := AsObj(listing["GiftDrop"])
 							if gift == nil {
 								gift = Obj{}
 							}
+							if Truthy(gift["IsQuery"]) || store_int(gift["Currency"], 0) > 0 {
+								continue
+							}
+							key := ""
+							kind := ""
+							if desc := store_text(gift["AvatarItemDesc"]); desc != "" {
+								key, kind = "avatar:"+desc, "avatar"
+							} else if desc := store_text(gift["ConsumableItemDesc"]); desc != "" {
+								key, kind = "consumable:"+desc, "consumable"
+							} else if guid := store_text(gift["EquipmentModificationGuid"]); guid != "" {
+								key, kind = "skin:"+guid, "skin"
+							} else if id := store_text(gift["CustomAvatarItemId"]); id != "" {
+								key, kind = "custom:"+id, "avatar"
+							} else {
+								continue
+							}
+							if seen[key] {
+								continue
+							}
+							seen[key] = true
 							result = append(result, Obj{
 								"catalog_id":            catalogID,
-								"kind":                  store_kind(gift),
+								"kind":                  kind,
 								"name":                  store_text(gift["FriendlyName"]),
 								"rarity":                store_int(gift["Rarity"], 0),
 								"price":                 store_tokenPrice(listing),
@@ -407,13 +428,185 @@ func ServedCustomSave(save Obj, quest bool) Obj {
 	return result
 }
 
-// StoreCustomItem returns a store-backed custom avatar item record for a
-// GUID, or nil Obj when there is none.
-func StoreCustomItem(itemID any) Obj {
-	wanted := store_text(itemID)
-	if wanted == "" {
-		return nil
+// store_customTicketCurrencies mirrors storefrontCurrencies: items the
+// storefronts sell only for a non-token currency (ticket rewards).
+func store_customTicketCurrencies() map[string]Obj {
+	tokens := map[string]bool{}
+	other := map[string]Obj{}
+	for _, path := range StaticGlobJSON("storefronts") {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		v, err := DecodeJSONBytes(data)
+		if err != nil {
+			continue
+		}
+		catalog := AsObj(v)
+		if catalog == nil {
+			continue
+		}
+		for _, raw := range AsArr(catalog["StoreItems"]) {
+			item := AsObj(raw)
+			if item == nil {
+				continue
+			}
+			drop := AsObj(item["GiftDrop"])
+			if drop == nil {
+				continue
+			}
+			info := AsObj(AsObj(drop["AvatarItemInfo"]))
+			if info == nil {
+				continue
+			}
+			id, ok := info["DownloadableAvatarItemId"].(string)
+			if !ok || id == "" {
+				continue
+			}
+			key := strings.ToLower(id)
+			for _, p := range AsArr(item["Prices"]) {
+				po := AsObj(p)
+				if po == nil {
+					continue
+				}
+				currency := store_int(po["CurrencyType"], 0)
+				if currency == 2 {
+					tokens[key] = true
+				} else if _, exists := other[key]; !exists {
+					other[key] = Obj{"currency": currency, "price": store_int(po["Price"], 0)}
+				}
+			}
+		}
 	}
+	for key := range tokens {
+		delete(other, key)
+	}
+	return other
+}
+
+func store_prefixThumbnail(name any) any {
+	s, ok := name.(string)
+	if !ok || s == "" {
+		return name
+	}
+	if strings.HasPrefix(s, "avatar/") {
+		return s
+	}
+	return "avatar/" + s
+}
+
+func store_normalizeCustomRec(raw Obj, currencies map[string]Obj) Obj {
+	rec := CloneObj(raw)
+	delete(rec, "PurchaseInfo")
+	rec["CreatorAccountId"] = 1
+	if saves, ok := rec["CurrentSaves"].([]any); ok {
+		out := make([]any, 0, len(saves))
+		for _, sv := range saves {
+			save := AsObj(sv)
+			if save == nil {
+				out = append(out, sv)
+				continue
+			}
+			ns := CloneObj(save)
+			if name, exists := ns["ThumbnailFileName"]; exists {
+				ns["ThumbnailFileName"] = store_prefixThumbnail(name)
+			}
+			for _, key := range []string{"UnityAssetHash", "UnityAsset2Hash"} {
+				if val, exists := ns[key]; exists {
+					if _, isStr := val.(string); isStr {
+						ns[key] = ""
+					}
+				}
+			}
+			out = append(out, ns)
+		}
+		rec["CurrentSaves"] = out
+	} else if _, exists := rec["CurrentSaves"]; !exists {
+		rec["CurrentSaves"] = []any{}
+	}
+	if _, exists := rec["Tags"]; !exists {
+		rec["Tags"] = []any{}
+	}
+	if _, exists := rec["CustomBadgeMetadata"]; !exists {
+		rec["CustomBadgeMetadata"] = nil
+	}
+	rec["RankingContext"] = nil
+	rec["PurchaseInfo"] = nil
+	id := strings.ToLower(store_text(rec["CustomAvatarItemId"]))
+	if cur, ok := currencies[id]; ok {
+		rec["PurchaseCurrencyType"] = cur["currency"]
+		rec["Price"] = cur["price"]
+	} else {
+		rec["PurchaseCurrencyType"] = 2
+	}
+	return rec
+}
+
+var (
+	storeCustomMapCache map[string]Obj
+	storeCustomMapOnce  sync.Once
+)
+
+func store_customDB() (map[string]Obj, []string) {
+	storeCustomMapOnce.Do(func() {
+		currencies := store_customTicketCurrencies()
+		found := map[string]Obj{}
+		order := []string{}
+		addFile := func(key string, overwrite bool) {
+			raw, ok := ReadStatic(key)
+			if !ok || len(raw) == 0 {
+				return
+			}
+			v, err := DecodeJSONBytes(raw)
+			if err != nil {
+				return
+			}
+			rows := AsArr(v)
+			if rows == nil {
+				if o := AsObj(v); o != nil {
+					rows = AsArr(o["Results"])
+				}
+			}
+			for _, rv := range rows {
+				row := AsObj(rv)
+				if row == nil {
+					continue
+				}
+				id := store_text(row["CustomAvatarItemId"])
+				if id == "" {
+					continue
+				}
+				key := strings.ToLower(id)
+				if _, exists := found[key]; exists && !overwrite {
+					continue
+				}
+				if _, exists := found[key]; !exists {
+					order = append(order, key)
+				}
+				found[key] = store_normalizeCustomRec(row, currencies)
+			}
+		}
+		// The first-party exports are the richer, current records; the old
+		// 2025 export fills any GUID the newer files do not carry.
+		addFile("db/2025-1-cai.json", true)
+		addFile("db/studio87-extras.json", true)
+		addFile(storeCustomAsset, false)
+		storeCustomMapCache = found
+		storeCustomOrder = order
+		items := make([]Obj, 0, len(order))
+		for _, key := range order {
+			items = append(items, found[key])
+		}
+		storeCustomCache = items
+	})
+	return storeCustomMapCache, storeCustomOrder
+}
+
+var storeCustomOrder []string
+
+// store_syntheticCustomItem builds a storefront-backed record for a GUID when
+// the custom-item exports do not carry it.
+func store_syntheticCustomItem(wanted string) Obj {
 	var entry Obj
 	for _, row := range StoreEntries() {
 		if AsStr(row["custom_avatar_item_id"]) == wanted {
@@ -436,7 +629,6 @@ func StoreCustomItem(itemID any) Obj {
 	if source == nil {
 		source = Obj{}
 	}
-
 	created := store_text(listing["AvailableAt"])
 	if created == "" {
 		created = store_text(source["CreatedAt"])
@@ -448,7 +640,6 @@ func StoreCustomItem(itemID any) Obj {
 	if description == "" {
 		description = store_text(source["Description"])
 	}
-
 	var baseAvatarItemID any
 	if n, ok := store_pyInt(source["BaseAvatarItemId"]); ok {
 		baseAvatarItemID = n
@@ -467,7 +658,6 @@ func StoreCustomItem(itemID any) Obj {
 	} else if t := store_text(source["ThumbnailImageFilename"]); t != "" {
 		thumbnail = t
 	}
-
 	modifiedAt := store_text(listing["AvailableAt"])
 	if modifiedAt == "" {
 		modifiedAt = store_text(source["ModifiedAt"])
@@ -475,12 +665,10 @@ func StoreCustomItem(itemID any) Obj {
 	if modifiedAt == "" {
 		modifiedAt = created
 	}
-
 	outfitType := store_int(source["OutfitType"], 101)
 	if outfitType == 0 {
 		outfitType = 101
 	}
-
 	currentSaves := []any{}
 	if arr := AsArr(source["CurrentSaves"]); arr != nil {
 		for _, sv := range arr {
@@ -495,7 +683,6 @@ func StoreCustomItem(itemID any) Obj {
 	if arr := AsArr(source["Tags"]); arr != nil {
 		tags = arr
 	}
-
 	return Obj{
 		"CustomAvatarItemId":     wanted,
 		"CreatorAccountId":       1,
@@ -522,67 +709,37 @@ func StoreCustomItem(itemID any) Obj {
 	}
 }
 
-// StoreCustomItems returns all store-backed custom avatar item records (cached).
+// StoreCustomItem returns a custom avatar item record for a GUID (case
+// insensitive), or nil Obj when there is none.
+func StoreCustomItem(itemID any) Obj {
+	wanted := store_text(itemID)
+	if wanted == "" {
+		return nil
+	}
+	items, _ := store_customDB()
+	if rec, ok := items[strings.ToLower(wanted)]; ok {
+		return rec
+	}
+	return store_syntheticCustomItem(wanted)
+}
+
+// StoreCustomItems returns all built-in custom avatar item records (cached).
 func StoreCustomItems() []Obj {
-	storeCustomOnce.Do(func() {
-		result := []Obj{}
-		for _, entry := range StoreEntries() {
-			id := AsStr(entry["custom_avatar_item_id"])
-			if id == "" {
-				continue
-			}
-			if record := StoreCustomItem(id); record != nil {
-				result = append(result, record)
-			}
-		}
-		storeCustomCache = result
-	})
+	store_customDB()
 	return storeCustomCache
 }
 
-// StorePurchaseInfo returns purchase info for a store-backed GUID, or nil.
+// StorePurchaseInfo returns the purchase-info projection for a custom avatar
+// item, or nil when the GUID is unknown.
 func StorePurchaseInfo(itemID any) Obj {
 	record := StoreCustomItem(itemID)
 	if record == nil {
 		return nil
 	}
-	var entry Obj
-	for _, row := range StoreEntries() {
-		if AsStr(row["custom_avatar_item_id"]) == AsStr(record["CustomAvatarItemId"]) {
-			entry = row
-			break
-		}
+	currency := 2
+	if v, ok := store_pyInt(record["PurchaseCurrencyType"]); ok {
+		currency = v
 	}
-	if entry == nil {
-		return nil // unreachable: custom_item only succeeds for a catalog entry
-	}
-	listing := AsObj(entry["listing"])
-	if listing == nil {
-		listing = Obj{}
-	}
-	gift := AsObj(entry["gift"])
-	if gift == nil {
-		gift = Obj{}
-	}
-
-	var sale any
-	if prices := AsArr(listing["Prices"]); prices != nil {
-		for _, p := range prices {
-			price, ok := p.(Obj)
-			if !ok || store_int(price["CurrencyType"], 0) != 2 {
-				continue
-			}
-			if rawSale, ok := price["StorefrontSaleData"].(Obj); ok {
-				sale = Obj{
-					"SalePercent":   store_int(rawSale["SalePercent"], 0),
-					"SaleStartDate": rawSale["SaleStartDate"],
-					"SaleEndDate":   rawSale["SaleEndDate"],
-				}
-			}
-			break
-		}
-	}
-
 	return Obj{
 		"ItemId": Obj{"itemType": 3, "itemId": record["CustomAvatarItemId"]},
 		"PurchaseMethodId": Obj{
@@ -592,17 +749,21 @@ func StorePurchaseInfo(itemID any) Obj {
 		},
 		"Prices": []any{
 			Obj{
-				"CurrencyType":       2,
-				"Price":              record["Price"],
-				"StorefrontSaleData": sale,
+				"CurrencyType": currency,
+				"Price":        record["Price"],
+				"StorefrontSaleData": Obj{
+					"SalePercent":   0,
+					"SaleStartDate": nil,
+					"SaleEndDate":   nil,
+				},
 			},
 		},
-		"NewUntil":                   listing["NewUntil"],
-		"AvailableAt":                listing["AvailableAt"],
-		"AvailableUntil":             listing["AvailableUntil"],
-		"CanBeGifted":                Truthy(listing["CanBeGifted"]),
-		"CanApplySubscriberDiscount": true,
-		"SubscribersOnly":            Truthy(gift["SubscribersOnly"]),
-		"IsFeatured":                 Truthy(listing["IsFeatured"]),
+		"NewUntil":                   nil,
+		"AvailableAt":                record["CreatedAt"],
+		"AvailableUntil":             nil,
+		"CanBeGifted":                true,
+		"CanApplySubscriberDiscount": false,
+		"SubscribersOnly":            false,
+		"IsFeatured":                 Truthy(record["IsFeatured"]),
 	}
 }

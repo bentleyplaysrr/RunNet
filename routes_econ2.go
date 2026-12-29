@@ -650,6 +650,34 @@ func econHGetUgcPurchasablesForRoom(c *Ctx) {
 	c.OK(econShape("getApiUgcPurchasablesV1ItemsRoomByRoomId", items))
 }
 
+func econUgcPurchasable(record Obj, roomID int) Obj {
+	imageName := ""
+	if s, ok := record["ThumbnailImageFilename"].(string); ok && s != "" {
+		imageName = s
+	} else if saves := AsArr(record["CurrentSaves"]); saves != nil {
+		for _, sv := range saves {
+			if so := AsObj(sv); so != nil {
+				if s, ok := so["ThumbnailFileName"].(string); ok && s != "" {
+					imageName = s
+					break
+				}
+			}
+		}
+	}
+	return Obj{
+		"ItemType":           3,
+		"ItemId":             econText(record["CustomAvatarItemId"]),
+		"Name":               econText(record["Name"]),
+		"Description":        econText(record["Description"]),
+		"ImageName":          imageName,
+		"RoomId":             roomID,
+		"Price":              econAsInt(record["Price"], 0),
+		"PurchaseCurrencyId": nil,
+		"CreatedAt":          econText(record["CreatedAt"]),
+		"ModifiedAt":         econText(record["ModifiedAt"]),
+	}
+}
+
 func econHPostUgcPurchasablesBulk(c *Ctx) {
 	_, _, ok := econRequiredAuth(c)
 	if !ok {
@@ -657,39 +685,31 @@ func econHPostUgcPurchasablesBulk(c *Ctx) {
 		return
 	}
 	bodyAny := econPayload(c)
-	_, isObj := bodyAny.(Obj)
+	body, isObj := bodyAny.(Obj)
 	idsVal := econField(bodyAny, "Ids", nil)
 	ids, isList := idsVal.([]any)
 	if !isObj || !isList {
-		c.Empty(400)
+		c.JSON(400, Obj{"error": "Ids is required"})
 		return
 	}
-	roomID := econAsInt(econField(bodyAny, "RoomId", nil), 0)
+	roomID := econAsInt(econField(body, "RoomId", nil), 0)
 	items := make([]any, 0)
 	for _, identifierAny := range ids {
-		identifier, isDict := identifierAny.(Obj)
-		if !isDict || econAsInt(econField(identifier, "itemType", nil), 0) != 3 {
+		identifier := AsObj(identifierAny)
+		if identifier == nil || econAsInt(econField(identifier, "itemType", nil), 0) != 3 {
 			continue
 		}
-		itemID := econText(econField(identifier, "itemId", nil), "")
-		record := econCustomAvatarItem(itemID)
-		if !Truthy(record) {
+		itemID, isStr := econField(identifier, "itemId", nil).(string)
+		if !isStr {
 			continue
 		}
-		items = append(items, Obj{
-			"ItemType":           3,
-			"ItemId":             itemID,
-			"Name":               econText(record["Name"], ""),
-			"Description":        econText(record["Description"], ""),
-			"ImageName":          econText(record["ImageName"], ""),
-			"RoomId":             roomID,
-			"Price":              econAsInt(record["Price"], 0),
-			"PurchaseCurrencyId": record["PurchaseCurrencyId"],
-			"CreatedAt":          econText(record["CreatedAt"], ""),
-			"ModifiedAt":         econText(record["ModifiedAt"], ""),
-		})
+		record := StoreCustomItem(itemID)
+		if record == nil {
+			continue
+		}
+		items = append(items, econUgcPurchasable(record, roomID))
 	}
-	c.OK(econShape("postApiUgcPurchasablesV1ItemsBulk", items))
+	c.OK(items)
 }
 
 func econHPostItemsPurchaseInfos(c *Ctx) {
@@ -703,42 +723,26 @@ func econHPostItemsPurchaseInfos(c *Ctx) {
 	idsVal := econField(bodyAny, "Ids", nil)
 	ids, isList := idsVal.([]any)
 	if !isObj || !isList {
-		c.Empty(400)
+		c.JSON(400, Obj{"error": "Ids is required"})
 		return
 	}
 	infos := make([]any, 0)
 	for _, identifierAny := range ids {
-		identifier, isDict := identifierAny.(Obj)
-		if !isDict || econAsInt(econField(identifier, "itemType", nil), 0) != 3 {
+		identifier := AsObj(identifierAny)
+		if identifier == nil || econAsInt(econField(identifier, "itemType", nil), 0) != 3 {
 			continue
 		}
-		itemID := econText(econField(identifier, "itemId", nil), "")
-		record := econCustomAvatarItem(itemID)
+		itemID, isStr := econField(identifier, "itemId", nil).(string)
+		if !isStr {
+			continue
+		}
 		info := StorePurchaseInfo(itemID)
-		if record == nil && info == nil {
-			continue
-		}
 		if info == nil {
-			info = Obj{
-				"ItemId":           Obj{"itemType": 3, "itemId": itemID},
-				"PurchaseMethodId": Obj{"Type": 1, "NumberId": nil, "Guid": itemID},
-				"Prices": []any{Obj{
-					"CurrencyType":       2,
-					"Price":              econAsInt(record["Price"], 0),
-					"StorefrontSaleData": nil,
-				}},
-				"NewUntil":                   nil,
-				"AvailableAt":                nil,
-				"AvailableUntil":             nil,
-				"CanBeGifted":                Truthy(record["IsGiftable"]),
-				"CanApplySubscriberDiscount": true,
-				"SubscribersOnly":            false,
-				"IsFeatured":                 false,
-			}
+			continue
 		}
 		infos = append(infos, info)
 	}
-	c.OK(econShape("postApiItemsPurchaseInfos", infos))
+	c.OK(infos)
 }
 
 func econHPostStorefrontPurchasableItems(c *Ctx) {
@@ -772,8 +776,11 @@ func econHGetStorefrontBalance(c *Ctx) {
 		return
 	}
 	currencyType := econAsInt(c.Param("currencyType"), 0)
-	balance := econTokenBalance(accountID, currencyType, -2)
-	c.OK(econShape("getApiStorefrontsV4BalanceByCurrencyType", []any{Obj{"CurrencyType": currencyType, "Platform": -2, "Balance": balance}}))
+	balance := 0
+	if econIsSpendable(currencyType) {
+		balance = econTokenBalance(accountID, currencyType, -2)
+	}
+	c.OK([]any{Obj{"CurrencyType": currencyType, "Platform": econAllPlatforms, "Balance": balance}})
 }
 
 func econStorefrontBuild(c *Ctx) (int, bool) {
@@ -818,378 +825,13 @@ func econStorefrontBuild(c *Ctx) (int, bool) {
 }
 
 func econHGetGiftDropStore(c *Ctx) {
-	if econText(c.Param("id"), "") != "3" {
-		c.Empty(404)
-		return
-	}
-	build, hasBuild := econStorefrontBuild(c)
-	name := "sf3-2025.json"
-	if hasBuild && build <= 20230414 {
-		name = "sf3.json"
-	}
-	raw, ok := ReadStatic("storefronts/" + name)
+	build, hasBuild := econAuthedBuild(c)
+	catalog, ok := econLoadStorefront(econText(c.Param("id"), ""), build, hasBuild)
 	if !ok {
 		c.Empty(404)
 		return
 	}
-	parsed, err := DecodeJSONBytes(raw)
-	if err != nil {
-		c.Empty(404)
-		return
-	}
-	catalog := econBObjOrEmpty(parsed)
-	c.OK(econShape("getApiStorefrontsV3GiftdropstoreById", catalog))
-}
-
-func econHPostStorefrontBuyItem(c *Ctx) {
-	accountID, _, ok := econRequiredAuth(c)
-	if !ok {
-		c.Unauthorized()
-		return
-	}
-	bodyAny := econPayload(c)
-	body, isObj := bodyAny.(Obj)
-	if !isObj || !econBIsInt(econField(body, "PurchasableItemId", nil)) {
-		c.OK(Obj{"error": "Invalid body"})
-		return
-	}
-	itemID := econAsInt(econField(body, "PurchasableItemId", nil), 0)
-	price := econAsInt(econField(body, "RequestedPrice", nil), 0)
-	if price < 0 {
-		price = 0
-	}
-	currencyType := econAsInt(econField(body, "CurrencyType", 2), 2)
-	balance := econTokenBalance(accountID, currencyType, -2)
-	if balance < price {
-		c.JSON(400, Obj{"error": "Insufficient balance"})
-		return
-	}
-	gift := econBObjOrEmpty(econField(body, "Gift", nil))
-	recipient := econAsInt(econField(gift, "ToPlayerId", nil), accountID)
-	if recipient == 0 {
-		recipient = accountID
-	}
-	fromAccount := 1
-	if len(gift) > 0 && !econAsBool(econField(gift, "Anonymous", nil), false) {
-		fromAccount = accountID
-	}
-	balanceAfter := econSetTokenBalance(accountID, balance-price, currencyType, -2)
-	econSave("econ_inventories", recipient, itemID, Obj{
-		"AccountId":         recipient,
-		"ItemId":            strconv.Itoa(itemID),
-		"ItemType":          2,
-		"PurchasableItemId": itemID,
-		"PurchasedAt":       econNow(),
-	})
-	entry := econCatalogEntry(itemID)
-	var data []any
-	if entry != nil {
-		granted := econBuyStorefrontListing(recipient, econBObjOrEmpty(entry["listing"]), gift, fromAccount)
-		d := Obj{"PurchasableItemId": itemID}
-		for k, v := range granted {
-			d[k] = v
-		}
-		data = []any{d}
-		if recipient != accountID {
-			notifyObj := Obj{}
-			for k, v := range d {
-				notifyObj[k] = v
-			}
-			notifyObj["FromGiftDropId"] = 0
-			notifyObj["Level"] = 0
-			Notify("GiftPackageReceivedImmediate", []int{recipient}, notifyObj)
-		}
-	} else {
-		box := econNewGiftBox(recipient, Obj{
-			"PurchasableItemId": itemID,
-			"Anonymous":         econAsBool(econField(gift, "Anonymous", nil), false),
-			"Message":           econText(econField(gift, "Message", nil), ""),
-		})
-		data = []any{Obj{"PurchasableItemId": itemID, "Id": box["GiftId"]}}
-	}
-	Notify("StorefrontBalancePurchase", []int{accountID}, Obj{"Balance": balanceAfter, "Delta": -price, "BalanceType": -2})
-	c.OK(econShape("postApiStorefrontsV2BuyItem", Obj{
-		"BalanceUpdates": []any{Obj{"UpdateResponse": 0, "Data": data}},
-		"Balance":        -price,
-		"CurrencyType":   currencyType,
-		"BalanceType":    -2,
-	}))
-}
-
-func econHPostItemsBulkpurchase(c *Ctx) {
-	accountID, claims, ok := econRequiredAuth(c)
-	if !ok {
-		c.Unauthorized()
-		return
-	}
-	refuse := func(msg string) {
-		c.OK(econEnvelope("postApiItemsBulkpurchase", nil, false, msg))
-	}
-	bodyAny := econPayload(c)
-	linesVal := econField(bodyAny, "PurchaseItemRequests", nil)
-	lines, linesIsList := linesVal.([]any)
-	_, bodyIsObj := bodyAny.(Obj)
-	if !bodyIsObj || !linesIsList || len(lines) == 0 {
-		refuse("PurchaseItemRequests must be a non-empty array")
-		return
-	}
-	currencyType := econAsInt(econField(bodyAny, "CurrencyType", 2), 2)
-	allowPartial := econAsBool(econField(bodyAny, "AllowPartialSuccess", nil), false)
-	skipGift := econAsBool(econField(bodyAny, "BypassGiftPackages", nil), false)
-	subscriber := IsPlus(claims)
-	buyer := accountID
-
-	failure := func(index int, method Obj, code int, errText string) Obj {
-		return Obj{"index": index, "ok": false, "code": code, "error": errText, "method": method}
-	}
-	normalMethod := func(rawAny any) Obj {
-		raw := econBObjOrEmpty(rawAny)
-		number := econField(raw, "NumberId", nil)
-		var numberVal any
-		if econBIsIntNonBool(number) {
-			numberVal = number
-		}
-		var guidVal any
-		if guid := econText(econField(raw, "Guid", nil), ""); guid != "" {
-			guidVal = guid
-		}
-		return Obj{
-			"Type":     econAsInt(econField(raw, "Type", nil), 0),
-			"NumberId": numberVal,
-			"Guid":     guidVal,
-		}
-	}
-
-	resolved := make([]Obj, 0, len(lines))
-	for index, lineAny := range lines {
-		line, isDict := lineAny.(Obj)
-		if !isDict {
-			resolved = append(resolved, failure(index, normalMethod(nil), 4, "No item available"))
-			continue
-		}
-		method := normalMethod(econField(line, "ItemPurchaseMethodId", nil))
-		requested := econField(line, "RequestedPrice", nil)
-		gift := econLineGift(line)
-		receiver := econLineReceiver(gift, buyer)
-
-		if econField(line, "CouponConsumablePlayerMappingId", nil) != nil {
-			resolved = append(resolved, failure(index, method, 5, "Coupons are not supported"))
-			continue
-		}
-		count := econAsInt(econField(line, "DuplicateItemCount", 1), 1)
-		if count < 1 {
-			resolved = append(resolved, failure(index, method, 7, "DuplicateItemCount must be positive"))
-			continue
-		}
-
-		if methodType := econAsInt(method["Type"], 0); methodType == 1 {
-			itemID := econText(method["Guid"], "")
-			record := econCustomAvatarItem(itemID)
-			if itemID == "" || record == nil || econAsInt(record["Accessibility"], 0) == 0 {
-				resolved = append(resolved, failure(index, method, 4, "Item not found"))
-				continue
-			}
-			if econAsInt(record["CreatorAccountId"], 0) == receiver {
-				resolved = append(resolved, failure(index, method, 8, "Cannot buy your own item"))
-				continue
-			}
-			if econOwnsCustomAvatarItem(receiver, itemID) {
-				resolved = append(resolved, failure(index, method, 3, "Already owned"))
-				continue
-			}
-			if currencyType != 2 || econAsInt(record["PurchaseCurrencyType"], 2) != 2 {
-				resolved = append(resolved, failure(index, method, 4, "Currency type not available"))
-				continue
-			}
-			if count != 1 {
-				resolved = append(resolved, failure(index, method, 7, "This item can only be bought once"))
-				continue
-			}
-			price := econAsInt(record["Price"], 0)
-			if !econBValueEqInt(requested, price) {
-				resolved = append(resolved, failure(index, method, 6, "Price has changed"))
-				continue
-			}
-			resolved = append(resolved, Obj{
-				"index": index, "ok": true, "kind": "custom", "method": method,
-				"item": record, "price": price, "count": 1, "gift": gift, "receiver": receiver,
-			})
-			continue
-		}
-
-		if econAsInt(method["Type"], 0) != 0 || method["NumberId"] == nil {
-			resolved = append(resolved, failure(index, method, 4, "Only storefront and custom item ids can be bought"))
-			continue
-		}
-		entry := econCatalogEntry(method["NumberId"])
-		if entry == nil {
-			resolved = append(resolved, failure(index, method, 4, "Item not found"))
-			continue
-		}
-		drop := econBObjOrEmpty(entry["gift"])
-		if count > 1 && econText(drop["ConsumableItemDesc"], "") == "" {
-			resolved = append(resolved, failure(index, method, 7, "This item can only be bought once"))
-			continue
-		}
-		charge, chargeOK := econCatalogCharge(econBObjOrEmpty(entry["listing"]), currencyType, requested, subscriber)
-		if !chargeOK {
-			resolved = append(resolved, failure(index, method, 6, "Price has changed"))
-			continue
-		}
-		resolved = append(resolved, Obj{
-			"index": index, "ok": true, "kind": "catalog", "method": method,
-			"entry": entry, "price": charge, "count": count, "gift": gift, "receiver": receiver,
-		})
-	}
-
-	buyable := make([]Obj, 0)
-	totalCount := 0
-	for _, line := range resolved {
-		if Truthy(line["ok"]) {
-			buyable = append(buyable, line)
-			totalCount += econAsInt(line["count"], 0)
-		}
-	}
-	if totalCount > 200 {
-		refuse("A bulk purchase is capped at 200 items")
-		return
-	}
-	var firstFailure Obj
-	for _, line := range resolved {
-		if !Truthy(line["ok"]) {
-			firstFailure = line
-			break
-		}
-	}
-	if !allowPartial && firstFailure != nil {
-		refuse(econText(firstFailure["error"], ""))
-		return
-	}
-
-	balance := econTokenBalance(buyer, currencyType, -2)
-	affordable := make([]Obj, 0)
-	total := 0
-	for _, line := range buyable {
-		cost := econAsInt(line["price"], 0) * econAsInt(line["count"], 0)
-		if total+cost > balance {
-			continue
-		}
-		total += cost
-		affordable = append(affordable, line)
-	}
-	if !allowPartial && len(affordable) != len(buyable) {
-		refuse("Insufficient balance")
-		return
-	}
-	if len(affordable) == 0 {
-		if firstFailure != nil {
-			refuse(econText(firstFailure["error"], ""))
-		} else {
-			refuse("Insufficient balance")
-		}
-		return
-	}
-
-	balanceAfter := econSetTokenBalance(buyer, balance-total, currencyType, -2)
-	if total > 0 {
-		Notify("StorefrontBalancePurchase", []int{buyer}, Obj{"Balance": balanceAfter, "Delta": -total, "BalanceType": -2})
-	}
-
-	bought := map[int]bool{}
-	for _, line := range affordable {
-		bought[econAsInt(line["index"], 0)] = true
-	}
-	packages := map[int]any{}
-	for _, line := range affordable {
-		gift := econBObjOrEmpty(line["gift"])
-		fromAccount := 1
-		if len(gift) > 0 && !econAsBool(econField(gift, "Anonymous", nil), false) {
-			fromAccount = buyer
-		}
-		receiver := econAsInt(line["receiver"], 0)
-		var drop Obj
-		if line["kind"] == "custom" {
-			record := econBObjOrEmpty(line["item"])
-			itemID := econText(record["CustomAvatarItemId"], "")
-			econGrantCustomAvatarItem(receiver, itemID, fromAccount)
-			creator := econAsInt(record["CreatorAccountId"], 0)
-			price := econAsInt(line["price"], 0)
-			if price > 0 && creator != 0 && creator != buyer {
-				creatorBalance := econTokenBalance(creator, currencyType, -2) + price
-				econSetTokenBalance(creator, creatorBalance, currencyType, -2)
-				Notify("StorefrontBalanceUpdate", []int{creator}, Obj{"Balance": creatorBalance, "Delta": price, "BalanceType": -2})
-			}
-			drop = Obj{"CustomAvatarItemId": itemID, "AvatarItemType": 0}
-		} else {
-			entry := econBObjOrEmpty(line["entry"])
-			drop = econResolveGiftDrop(econBObjOrEmpty(entry["listing"]), receiver)
-			econGrantStorefrontDrop(receiver, drop, fromAccount, econAsInt(line["count"], 0))
-		}
-		content := econGiftContent(drop, gift, fromAccount)
-		if line["kind"] == "catalog" {
-			if econText(drop["ConsumableItemDesc"], "") != "" {
-				content["ConsumableCount"] = econAsInt(line["count"], 0)
-			} else {
-				content["ConsumableCount"] = 0
-			}
-		}
-		var pkg any
-		if !skipGift {
-			box := econNewGiftBox(receiver, content)
-			pkg = econGiftPackage(box, content, receiver)
-			if receiver != buyer {
-				notifyObj := Obj{}
-				if pkgObj, isObj := pkg.(Obj); isObj {
-					for k, v := range pkgObj {
-						notifyObj[k] = v
-					}
-				}
-				notifyObj["FromGiftDropId"] = 0
-				notifyObj["Level"] = 0
-				Notify("GiftPackageReceivedImmediate", []int{receiver}, notifyObj)
-			}
-		}
-		packages[econAsInt(line["index"], 0)] = pkg
-	}
-
-	updates := make([]any, 0, len(resolved))
-	for _, line := range resolved {
-		idx := econAsInt(line["index"], 0)
-		sold := bought[idx]
-		var custom any
-		if sold && line["kind"] == "custom" {
-			custom = line["item"]
-		}
-		var codeVal any
-		if sold {
-			codeVal = 0
-		} else {
-			codeVal = line["code"]
-			if codeVal == nil {
-				// python line["code"] on an ok-but-unafordable line -> KeyError (500).
-				panic("KeyError: 'code'")
-			}
-		}
-		var pkg any
-		if sold {
-			pkg = packages[idx]
-		}
-		method := econBObjOrEmpty(line["method"])
-		updates = append(updates, Obj{
-			"UpdateResponse": codeVal,
-			"Data": Obj{
-				"GiftPackage":       pkg,
-				"PurchasableItemId": method["NumberId"],
-				"CustomAvatarItem":  custom,
-			},
-		})
-	}
-	c.OK(econEnvelope("postApiItemsBulkpurchase", Obj{
-		"Balance":        balanceAfter,
-		"CurrencyType":   currencyType,
-		"Platform":       -2,
-		"BalanceUpdates": updates,
-	}, true, nil))
+	c.OK(catalog)
 }
 
 func econInventionRecord(inventionID any) Obj {
@@ -1584,7 +1226,7 @@ func econHPostStorefrontBuyInvention(c *Ctx) {
 }
 
 func econHGetAdCarouselItems(c *Ctx) {
-	c.OK(econShape("getApiStorefrontsV1Adcarouselitems", make([]any, 0)))
+	c.OK(econStaticJson("ad-carousel-items.json", []any{}))
 }
 
 func econHGetPurchasePromotion(c *Ctx) {

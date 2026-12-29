@@ -905,15 +905,40 @@ func econCustomAvatarItem(itemID any) Obj {
 	return StoreCustomItem(wanted)
 }
 
+func econQuestAssetName(name any) any {
+	s, ok := name.(string)
+	if !ok || s == "" {
+		return name
+	}
+	if !strings.HasSuffix(s, ".assetbundle") {
+		return name
+	}
+	if strings.HasPrefix(s, "quest/") {
+		return s
+	}
+	return "quest/" + s
+}
+
+// econProjectOwnedCustomItem clones a custom item for a response and, when
+// quest is true, points its saves at the quest assetbundles (recflare's
+// toQuestCustomAvatarItem).
 func econProjectOwnedCustomItem(record Obj, quest ...bool) Obj {
 	q := false
 	if len(quest) > 0 {
 		q = quest[0]
 	}
 	result := CloneObj(record)
-	if _, ok := result["PurchaseInfo"]; !ok {
-		result["PurchaseInfo"] = nil
+	if _, ok := result["CurrentSaves"]; !ok {
+		result["CurrentSaves"] = []any{}
 	}
+	if _, ok := result["Tags"]; !ok {
+		result["Tags"] = []any{}
+	}
+	if _, ok := result["CustomBadgeMetadata"]; !ok {
+		result["CustomBadgeMetadata"] = nil
+	}
+	result["RankingContext"] = nil
+	result["PurchaseInfo"] = nil
 	if !q {
 		return result
 	}
@@ -923,11 +948,21 @@ func econProjectOwnedCustomItem(record Obj, quest ...bool) Obj {
 	}
 	projected := make([]any, 0, len(saves))
 	for _, save := range saves {
-		if so := AsObj(save); so != nil {
-			projected = append(projected, ServedCustomSave(so, q))
-		} else {
+		so := AsObj(save)
+		if so == nil {
 			projected = append(projected, save)
+			continue
 		}
+		ns := CloneObj(so)
+		ns["UnityAsset"] = econQuestAssetName(ns["UnityAsset"])
+		ns["UnityAsset2"] = econQuestAssetName(ns["UnityAsset2"])
+		if v, exists := ns["QuestUnityAssetHash"]; exists && v != nil {
+			ns["UnityAssetHash"] = v
+		}
+		if v, exists := ns["QuestUnityAsset2Hash"]; exists && v != nil {
+			ns["UnityAsset2Hash"] = v
+		}
+		projected = append(projected, ns)
 	}
 	result["CurrentSaves"] = projected
 	return result
@@ -972,9 +1007,6 @@ func econAllCustomAvatarItemRecords() []Obj {
 		if stock == nil {
 			continue
 		}
-		if _, ok := stock["IsPublished"]; !ok {
-			stock["IsPublished"] = true
-		}
 		add(stock, true)
 	}
 	for _, category := range []string{"customavataritems", "econ_custom_avatar_items"} {
@@ -995,12 +1027,15 @@ func econAllCustomAvatarItemRecords() []Obj {
 	return result
 }
 
+// econOwnsCustomAvatarItem reports whether accountID owns the custom item:
+// they created it or have a purchase row for it. Owning a GUID in the store
+// catalog is not ownership.
 func econOwnsCustomAvatarItem(accountID int, itemID any) bool {
 	wanted := econText(itemID)
 	if wanted == "" {
 		return false
 	}
-	if econCustomAvatarItem(wanted) != nil {
+	if record := econCustomAvatarItem(wanted); record != nil && econAsInt(record["CreatorAccountId"], 0) == accountID {
 		return true
 	}
 	wantedKey := Casefold(wanted)
@@ -1034,19 +1069,21 @@ func econGrantCustomAvatarItem(accountID int, itemID any, from ...int) Obj {
 	return grant
 }
 
+type econOwnedCustomEntry struct {
+	key      string
+	acquired string
+	record   Obj
+}
+
+// econOwnedCustomAvatarRecords mirrors getOwnedCustomAvatarItems: bought rows
+// plus items the account created (drafts included), oldest first.
 func econOwnedCustomAvatarRecords(accountID int, quest ...bool) []Obj {
 	q := false
 	if len(quest) > 0 {
 		q = quest[0]
 	}
-	found := Obj{}
-	order := []string{}
-	put := func(key string, rec Obj) {
-		if _, exists := found[key]; !exists {
-			order = append(order, key)
-		}
-		found[key] = rec
-	}
+	entries := []econOwnedCustomEntry{}
+	seen := map[string]bool{}
 	for _, grant := range econRecords("econ_inventories") {
 		if econAsInt(grant["AccountId"]) != accountID || econAsInt(grant["ItemType"]) != 3 {
 			continue
@@ -1057,46 +1094,40 @@ func econOwnedCustomAvatarRecords(accountID int, quest ...bool) []Obj {
 			continue
 		}
 		key := Casefold(itemID)
-		result := econProjectOwnedCustomItem(record, q)
-		grantedAt := econText(econOrValue(grant["GrantedAt"], grant["PurchasedAt"]))
-		if grantedAt != "" {
-			result["GrantedAt"] = grantedAt
+		if seen[key] {
+			continue
 		}
-		result["AcquiredAt"] = econOrValue(grantedAt, econText(record["CreatedAt"]))
-		put(key, result)
+		seen[key] = true
+		acquired := econText(econOrValue(grant["GrantedAt"], grant["PurchasedAt"]))
+		if acquired == "" {
+			acquired = econText(record["CreatedAt"])
+		}
+		entries = append(entries, econOwnedCustomEntry{key: key, acquired: acquired, record: record})
 	}
 	for _, record := range econAllCustomAvatarItemRecords() {
+		if econAsInt(record["CreatorAccountId"], 0) != accountID {
+			continue
+		}
 		itemID := econText(record["CustomAvatarItemId"])
 		key := Casefold(itemID)
-		if key == "" {
+		if key == "" || seen[key] {
 			continue
 		}
-		if _, exists := found[key]; exists {
-			continue
-		}
-		result := econProjectOwnedCustomItem(record, q)
-		if _, ok := result["AcquiredAt"]; !ok {
-			acquired := econText(result["CreatedAt"])
-			if acquired == "" {
-				acquired = "2025-01-01T00:00:00Z"
-			}
-			result["AcquiredAt"] = acquired
-		}
-		put(key, result)
+		seen[key] = true
+		entries = append(entries, econOwnedCustomEntry{
+			key: key, acquired: econText(record["CreatedAt"]), record: record,
+		})
 	}
-	rows := make([]Obj, 0, len(order))
-	for _, k := range order {
-		if o, ok := found[k].(Obj); ok {
-			rows = append(rows, o)
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].acquired != entries[j].acquired {
+			return entries[i].acquired < entries[j].acquired
 		}
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		ai, aj := econText(rows[i]["AcquiredAt"]), econText(rows[j]["AcquiredAt"])
-		if ai != aj {
-			return ai < aj
-		}
-		return econText(rows[i]["CustomAvatarItemId"]) < econText(rows[j]["CustomAvatarItemId"])
+		return entries[i].key < entries[j].key
 	})
+	rows := make([]Obj, 0, len(entries))
+	for _, entry := range entries {
+		rows = append(rows, econProjectOwnedCustomItem(entry.record, q))
+	}
 	return rows
 }
 
@@ -1125,77 +1156,22 @@ func econHoldsEquipment(accountID int, guid string) bool {
 }
 
 func econGiftContent(drop Obj, gift Obj, from ...int) Obj {
-	fromID := 1
+	fromID := econCoachAccountID
 	if len(from) > 0 {
 		fromID = from[0]
 	}
-	giftObj := gift
-	if giftObj == nil {
-		giftObj = Obj{}
+	var ctxAny any
+	if gift != nil {
+		if v, exists := gift["GiftContext"]; exists && v != nil {
+			ctxAny = v
+		}
 	}
-	avatarDesc := econText(drop["AvatarItemDesc"])
-	customID := econText(drop["CustomAvatarItemId"])
-	equipmentGuid := econText(drop["EquipmentModificationGuid"])
-	consumableDesc := econText(drop["ConsumableItemDesc"])
-	context := econField(giftObj, "GiftContext")
-	if context == nil {
-		context = drop["Context"]
-	}
-	var avatarItemType any
-	if avatarDesc != "" || customID != "" {
-		avatarItemType = econAsInt(drop["AvatarItemType"], 0)
-	}
-	var customAvatarItemId any
-	if customID != "" {
-		customAvatarItemId = customID
-	}
-	return Obj{
-		"FromPlayerId":               fromID,
-		"GiftContext":                context,
-		"ConsumableItemDesc":         consumableDesc,
-		"ConsumableCount":            0,
-		"ConsumableMappingId":        0,
-		"ConsumablePreExistingCount": 0,
-		"AvatarItemDesc":             avatarDesc,
-		"AvatarItemType":             avatarItemType,
-		"CustomAvatarItemId":         customAvatarItemId,
-		"CurrencyType":               econAsInt(drop["CurrencyType"]),
-		"Currency":                   econAsInt(drop["Currency"]),
-		"Xp":                         econAsInt(drop["Xp"]),
-		"PackageType":                0,
-		"Message":                    econText(econField(giftObj, "Message")),
-		"EquipmentPrefabName":        econText(drop["EquipmentPrefabName"]),
-		"EquipmentModificationGuid":  equipmentGuid,
-		"GiftRarity":                 econAsInt(drop["Rarity"]),
-		"Platform":                   -1,
-		"PlatformsToSpawnOn":         -1,
-		"BalanceType":                nil,
-	}
+	message := econGiftMessage(gift)
+	return econBuildGiftContent(drop, message, 0, 0, 0, fromID, ctxAny)
 }
 
 func econGiftPackage(box Obj, content Obj, receiverID int) Obj {
-	return Obj{
-		"Id":                        box["GiftId"],
-		"PlayerId":                  receiverID,
-		"FromPlayerId":              content["FromPlayerId"],
-		"ConsumableItemDesc":        content["ConsumableItemDesc"],
-		"AvatarItemType":            content["AvatarItemType"],
-		"AvatarItemDesc":            content["AvatarItemDesc"],
-		"CustomAvatarItemId":        content["CustomAvatarItemId"],
-		"EquipmentPrefabName":       content["EquipmentPrefabName"],
-		"EquipmentModificationGuid": content["EquipmentModificationGuid"],
-		"CurrencyType":              content["CurrencyType"],
-		"Currency":                  content["Currency"],
-		"Xp":                        content["Xp"],
-		"GiftContext":               content["GiftContext"],
-		"GiftRarity":                content["GiftRarity"],
-		"Message":                   content["Message"],
-		"Signature":                 nil,
-		"IsSignatureValid":          false,
-		"Platform":                  -1,
-		"PlatformsToSpawnOn":        -1,
-		"BalanceType":               -2,
-	}
+	return econMakeGiftPackage(box, receiverID)
 }
 
 func econCatalogEntry(catalogID any) Obj {
@@ -1331,46 +1307,28 @@ func econResolveGiftDrop(listing Obj, accountID int) Obj {
 }
 
 func econGrantStorefrontDrop(accountID int, drop Obj, rest ...int) {
-	fromID, count := 1, 1
+	fromID, count := econCoachAccountID, 1
 	if len(rest) > 0 {
 		fromID = rest[0]
 	}
 	if len(rest) > 1 {
 		count = rest[1]
 	}
-	if avatarDesc := econText(drop["AvatarItemDesc"]); avatarDesc != "" {
-		econSave("econ_inventories", accountID, fmt.Sprintf("avatar__%s", avatarDesc), Obj{
-			"AccountId":      accountID,
-			"ItemId":         avatarDesc,
-			"AvatarItemDesc": avatarDesc,
-			"ItemType":       2,
-			"GrantedAt":      econNow(),
-		})
+	if count < 1 {
+		count = 1
+	}
+	if econText(drop["AvatarItemDesc"]) != "" {
+		econGrantAvatarItem(accountID, drop)
 	}
 	if customID := econText(drop["CustomAvatarItemId"]); customID != "" {
 		econGrantCustomAvatarItem(accountID, customID, fromID)
 	}
-	if equipmentGuid := econText(drop["EquipmentModificationGuid"]); equipmentGuid != "" {
-		econSave("econ_equipment", accountID, equipmentGuid, Obj{
-			"AccountId":           accountID,
-			"ModificationGuid":    equipmentGuid,
-			"EquipmentPrefabName": econText(drop["EquipmentPrefabName"]),
-			"GrantedAt":           econNow(),
-		})
+	if guid := econText(drop["EquipmentModificationGuid"]); guid != "" {
+		econGrantEquipment(accountID, drop)
 	}
-	if consumableDesc := econText(drop["ConsumableItemDesc"]); consumableDesc != "" {
-		existing := econFind("econ_consumables", accountID, consumableDesc)
-		held := econAsInt(existing["Count"])
-		n := count
-		if n < 1 {
-			n = 1
-		}
-		econSave("econ_consumables", accountID, consumableDesc, Obj{
-			"AccountId":          accountID,
-			"ConsumableItemDesc": consumableDesc,
-			"Count":              held + n,
-			"ModifiedAt":         econNow(),
-		})
+	if desc := econText(drop["ConsumableItemDesc"]); desc != "" {
+		units := econConsumablePackSize(drop) * count
+		econGrantConsumable(accountID, desc, units)
 	}
 }
 
@@ -1395,8 +1353,35 @@ func econBuyStorefrontListing(accountID int, listing Obj, gift Obj, from ...int)
 // ---------------------------------------------------------------------------
 
 func econHPostApiAvatarV1LockeditemsBulk(c *Ctx) {
-	_ = econPayload(c)
-	c.OK(econShape("postApiAvatarV1LockeditemsBulk", []any{}))
+	catalogue := econCatalogAvatarItems()
+	requested := []string{}
+	if v, err := c.JSONBody(); err == nil {
+		if body := AsObj(v); body != nil {
+			if arr, ok := body["AvatarItemDescriptions"].([]any); ok {
+				for _, item := range arr {
+					if s, ok := item.(string); ok {
+						requested = append(requested, s)
+					}
+				}
+			}
+		}
+	}
+	if len(requested) == 0 {
+		c.OK(catalogue)
+		return
+	}
+	wanted := map[string]bool{}
+	for _, desc := range requested {
+		wanted[desc] = true
+	}
+	filtered := make([]any, 0)
+	for _, item := range catalogue {
+		row := AsObj(item)
+		if row != nil && wanted[econText(row["AvatarItemDesc"])] {
+			filtered = append(filtered, row)
+		}
+	}
+	c.OK(filtered)
 }
 
 func econHGetApiAvatarV1Defaultunlocked(c *Ctx) {
@@ -1418,27 +1403,26 @@ func econHGetApiAvatarV4Items(c *Ctx) {
 		if econAsInt(record["AccountId"]) != accountID {
 			continue
 		}
+		if econAsInt(record["ItemType"], 2) == 3 {
+			continue
+		}
 		descriptor := econText(econOrValue(record["AvatarItemDesc"], record["ItemId"]))
 		if !strings.Contains(descriptor, ",") {
 			continue
 		}
-		owned = append(owned, Obj{
-			"AvatarItemId":     econOrValue(record["AvatarItemId"], econOrValue(record["PurchasableItemId"], 0)),
-			"AvatarItemDesc":   descriptor,
-			"FriendlyName":     econText(econOrValue(record["FriendlyName"], record["Name"])),
-			"Tooltip":          econText(econOrValue(record["Tooltip"], record["Description"])),
-			"TagList":          econText(record["TagList"]),
-			"AvatarItemType":   econOrValue(record["AvatarItemType"], 0),
-			"Rarity":           econOrValue(record["Rarity"], 0),
-			"IsBaseAvatarItem": Truthy(record["IsBaseAvatarItem"]),
-		})
+		owned = append(owned, record)
 	}
+	sort.SliceStable(owned, func(i, j int) bool {
+		di := econText(econOrValue(owned[i]["AvatarItemDesc"], owned[i]["ItemId"]))
+		dj := econText(econOrValue(owned[j]["AvatarItemDesc"], owned[j]["ItemId"]))
+		return di < dj
+	})
 	defaults := econStaticJson("default-avatar-items.json", []any{})
 	defaultList, isList := econListOf(defaults)
 	if !isList {
 		defaultList = []any{}
 	}
-	items := []any{}
+	items := make([]any, 0, len(owned)+len(defaultList))
 	for _, item := range owned {
 		items = append(items, econAvatarItemV4(item))
 	}
@@ -1447,7 +1431,7 @@ func econHGetApiAvatarV4Items(c *Ctx) {
 			items = append(items, econAvatarItemV4(io))
 		}
 	}
-	c.OK(econShape("getApiAvatarV4Items", items))
+	c.OK(items)
 }
 
 func econHGetEconCustomAvatarItemsOwnedby(c *Ctx) {
@@ -1466,53 +1450,41 @@ func econHGetEconCustomAvatarItemsOwnedby(c *Ctx) {
 			}
 		}
 	}
-	results := econOwnedCustomAvatarRecords(target, quest)
-	if target != accountID {
-		filtered := []Obj{}
-		for _, record := range results {
-			if Truthy(record["IsPublished"]) || Truthy(record["GrantedAt"]) {
-				filtered = append(filtered, record)
-			}
+	owned := econOwnedCustomAvatarRecords(target, false)
+	visible := make([]Obj, 0, len(owned))
+	for _, record := range owned {
+		if target != accountID && econAsInt(record["Accessibility"], 0) == 0 {
+			continue
 		}
-		results = filtered
-	}
-	if len(outfitTypes) > 0 {
-		filtered := []Obj{}
-		for _, record := range results {
-			if outfitTypes[econAsInt(record["OutfitType"])] {
-				filtered = append(filtered, record)
-			}
+		if len(outfitTypes) > 0 && !outfitTypes[econAsInt(record["OutfitType"], 101)] {
+			continue
 		}
-		results = filtered
+		if quest {
+			record = econProjectOwnedCustomItem(record, true)
+		}
+		visible = append(visible, record)
 	}
-	total := len(results)
+	total := len(visible)
 	skip := econAsInt(c.Query("skip"))
 	if skip < 0 {
 		skip = 0
 	}
-	take := econAsInt(c.Query("take"))
-	if take > 0 {
-		end := skip + take
-		if skip > len(results) {
-			skip = len(results)
-		}
-		if end > len(results) {
-			end = len(results)
-		}
-		if end < skip {
-			end = skip
-		}
-		results = results[skip:end]
-	} else if skip > 0 {
-		if skip > len(results) {
-			skip = len(results)
-		}
-		results = results[skip:]
+	take := econAsInt(c.Query("take"), 1000)
+	if take < 0 {
+		take = 0
 	}
-	c.OK(econShape("getEconCustomAvatarItemsV1OwnedbyByAccountId", Obj{
-		"Results":      results,
-		"TotalResults": total,
-	}))
+	if take > 1000 {
+		take = 1000
+	}
+	if skip > len(visible) {
+		skip = len(visible)
+	}
+	end := skip + take
+	if end > len(visible) {
+		end = len(visible)
+	}
+	page := visible[skip:end]
+	c.OK(Obj{"Results": page, "TotalResults": total})
 }
 
 func econHPostCircuitsRoomRewardsGrantRoomBadge(c *Ctx) {
@@ -1555,17 +1527,11 @@ func econHGetEconCustomAvatarItemsOwned(c *Ctx) {
 	}
 	quest := econAsInt(c.Query("unityAssetTarget")) == 2
 	results := econOwnedCustomAvatarRecords(accountID, quest)
-	c.OK(econShape("getEconCustomAvatarItemsV1Owned", Obj{
-		"Results":      results,
-		"TotalResults": len(results),
-	}))
+	c.OK(Obj{"Results": results, "TotalResults": len(results)})
 }
 
 func econHGetApiObjectivesMyprogress(c *Ctx) {
-	c.OK(econShape("getApiObjectivesV1Myprogress", Obj{
-		"Objectives":      []any{},
-		"ObjectiveGroups": []any{},
-	}))
+	c.OK(econStaticJson("my-progress.json", Obj{"Objectives": []any{}, "ObjectiveGroups": []any{}}))
 }
 
 func econHGetApiObjectivesCleargroupGet(c *Ctx) {
@@ -1619,11 +1585,12 @@ func econHPostApiAvatarV2Set(c *Ctx) {
 }
 
 func econChecklistRows() []Obj {
-	rows := make([]Obj, 0, 5)
-	for index := 0; index < 5; index++ {
+	objectives := []int{38, 32, 2, 30, 6}
+	rows := make([]Obj, 0, len(objectives))
+	for index, objective := range objectives {
 		rows = append(rows, Obj{
 			"Order":        index,
-			"Objective":    index + 1,
+			"Objective":    objective,
 			"Count":        1,
 			"CreditAmount": 25,
 		})
@@ -1892,7 +1859,7 @@ func econHGetApiAvatarV2Gifts(c *Ctx) {
 		c.Unauthorized()
 		return
 	}
-	boxes := []any{}
+	found := []Obj{}
 	for _, record := range econRecords("econ_giftboxes") {
 		if econAsInt(record["AccountId"]) != accountID {
 			continue
@@ -1902,32 +1869,43 @@ func econHGetApiAvatarV2Gifts(c *Ctx) {
 			box["Id"] = econNextGiftId()
 			econSave("econ_giftboxes", accountID, econText(box["GiftId"]), box)
 		}
-		boxes = append(boxes, box)
+		found = append(found, box)
 	}
-	c.OK(econShape("getApiAvatarV2Gifts", boxes))
+	sort.SliceStable(found, func(i, j int) bool {
+		return econAsInt(found[i]["Id"], 0) < econAsInt(found[j]["Id"], 0)
+	})
+	boxes := make([]any, 0, len(found))
+	for _, box := range found {
+		boxes = append(boxes, econStoredGiftDTO(box))
+	}
+	c.OK(boxes)
 }
 
 func econHPostApiAvatarV2GiftsConsume(c *Ctx) {
 	body := econPayload(c)
-	boxID := econText(econField(body, "Id"))
+	giftID := econAsInt(econField(body, "Id"), 0)
 	authID, _, authOk := c.Auth()
-	var box Obj
-	if boxID != "" {
+	if authOk && giftID != 0 {
+		var box Obj
 		for _, record := range econRecords("econ_giftboxes") {
-			if PyStr(record["Id"]) == boxID || econText(record["GiftId"]) == boxID {
-				box = record
-				break
+			if econAsInt(record["Id"], 0) != giftID {
+				continue
+			}
+			if econAsInt(record["AccountId"], 0) != authID {
+				c.Empty(403)
+				return
+			}
+			box = record
+			break
+		}
+		if box != nil {
+			econDrop("econ_giftboxes", econAsInt(box["AccountId"], 0), econText(box["GiftId"]))
+			if desc := econText(box["ConsumableItemDesc"]); desc != "" {
+				econAnnounceConsumableRows(authID, desc, econAsInt(box["ConsumableMappingId"], 0), econAsInt(box["ConsumablePreExistingCount"], 0))
 			}
 		}
 	}
-	if Truthy(box) && authOk && econAsInt(box["AccountId"]) != authID {
-		c.Empty(403)
-		return
-	}
-	if Truthy(box) && authOk {
-		econDrop("econ_giftboxes", econAsInt(box["AccountId"]), econText(box["GiftId"]))
-	}
-	c.OK(econShape("postApiAvatarV2GiftsConsume", Obj{"error": "", "success": true, "value": nil}))
+	c.OK(Obj{"error": "", "success": true, "value": nil})
 }
 
 func econHGetApiAvatarV2ById(c *Ctx) {
@@ -1970,11 +1948,25 @@ func econHGetApiEquipmentGetUnlocked(c *Ctx) {
 	}
 	owned := []Obj{}
 	for _, record := range econRecords("econ_equipment") {
-		if econAsInt(record["AccountId"]) == accountID {
-			owned = append(owned, record)
+		if econAsInt(record["AccountId"]) != accountID {
+			continue
 		}
+		prefab := econText(econOrValue(record["PrefabName"], record["EquipmentPrefabName"]))
+		guid := econText(econOrValue(record["ModificationGuid"], record["EquipmentModificationGuid"]))
+		owned = append(owned, Obj{
+			"ModificationGuid": guid,
+			"PrefabName":       prefab,
+			"FriendlyName":     econText(record["FriendlyName"]),
+			"Tooltip":          econText(record["Tooltip"]),
+			"Rarity":           econAsInt(record["Rarity"], 0),
+			"PlatformMask":     econAsInt(record["PlatformMask"], -1),
+			"Favorited":        Truthy(record["Favorited"]),
+		})
 	}
-	c.OK(econShape("getApiEquipmentV2GetUnlocked", owned))
+	sort.SliceStable(owned, func(i, j int) bool {
+		return econText(owned[i]["ModificationGuid"]) < econText(owned[j]["ModificationGuid"])
+	})
+	c.OK(owned)
 }
 
 func econEquipmentUpdate(c *Ctx) {
@@ -1983,32 +1975,28 @@ func econEquipmentUpdate(c *Ctx) {
 		c.Unauthorized()
 		return
 	}
-	body := econPayload(c)
-	bodyObj := AsObj(body)
-	_, isList := econListOf(body)
-	if bodyObj == nil && !isList {
+	body, err := c.JSONBody()
+	entries, isList := econListOf(body)
+	if err != nil || !isList {
 		c.Empty(400)
 		return
-	}
-	var entries []any
-	if isList {
-		entries, _ = econListOf(body)
-	} else {
-		entries = econAsList(econField(bodyObj, "Equipment"))
 	}
 	for _, entry := range entries {
 		eo := AsObj(entry)
 		if eo == nil {
 			continue
 		}
-		guid := econText(econField(eo, "ModificationGuid"))
-		if guid == "" {
+		guid, isStr := eo["ModificationGuid"].(string)
+		if !isStr || guid == "" {
 			continue
 		}
 		record := econFind("econ_equipment", accountID, guid)
 		if Truthy(record) {
-			record["Favorited"] = econAsBool(econField(eo, "Favorited"))
-			record["ModifiedAt"] = econNow()
+			favorited := false
+			if b, isBool := eo["Favorited"].(bool); isBool && b {
+				favorited = true
+			}
+			record["Favorited"] = favorited
 			econSave("econ_equipment", accountID, guid, record)
 		}
 	}
@@ -2016,20 +2004,29 @@ func econEquipmentUpdate(c *Ctx) {
 }
 
 func econHGetApiConsumablesAll(c *Ctx) {
-	c.OK(econShape("getApiConsumablesV1All", []any{}))
+	c.OK(econConsumableDefs())
 }
 
 func econHPostApiConsumablesQueryBulk(c *Ctx) {
 	_ = econPayload(c)
-	c.OK(econShape("postApiConsumablesV1QueryBulk", []any{}))
+	c.OK([]any{})
 }
 
 func econHGetApiConsumablesGetUnlocked(c *Ctx) {
-	if _, _, ok := econRequiredAuth(c); !ok {
+	accountID, _, ok := econRequiredAuth(c)
+	if !ok {
 		c.Unauthorized()
 		return
 	}
-	c.OK(econShape("getApiConsumablesV2GetUnlocked", []any{}))
+	items := econUnlockedConsumables(accountID)
+	if build, hasBuild := econAuthedBuild(c); hasBuild && build >= 20260323 {
+		for _, raw := range items {
+			if item := AsObj(raw); item != nil {
+				item["IsRRO"] = econIsRROConsumable(econText(item["ConsumableItemDesc"]))
+			}
+		}
+	}
+	c.OK(items)
 }
 
 func econHPostApiConsumablesConsume(c *Ctx) {
@@ -2039,25 +2036,16 @@ func econHPostApiConsumablesConsume(c *Ctx) {
 		return
 	}
 	body := econPayload(c)
-	consumableID := econText(econField(body, "Id"))
+	consumableID := econAsInt(econField(body, "Id"), 0)
 	delta := econAsInt(econField(body, "DeltaCount", 1), 1)
-	record := econFind("econ_consumables", accountID, consumableID)
-	if Truthy(record) {
-		sub := delta
-		if sub == 0 {
-			sub = 1
-		}
-		remaining := econAsInt(record["Count"]) - sub
-		if remaining <= 0 {
-			econDrop("econ_consumables", accountID, consumableID)
-			Notify("ConsumableMappingRemoved", []int{accountID}, Obj{"Id": consumableID})
-		} else {
-			record["Count"] = remaining
-			record["ModifiedAt"] = econNow()
-			econSave("econ_consumables", accountID, consumableID, record)
+	if consumableID != 0 && delta > 0 {
+		if consumed, found := econConsumeConsumableRow(accountID, consumableID, delta); found {
+			if econAsInt(consumed["Remaining"], 0) == 0 {
+				econPushConsumableRemoved(accountID, consumed)
+			}
 		}
 	}
-	c.OK(econShape("postApiConsumablesV1Consume", Obj{"error": "", "success": true, "value": nil}))
+	c.OK(Obj{"error": "", "success": true, "value": nil})
 }
 
 func econHPostApiConsumablesUpdateActive(c *Ctx) {

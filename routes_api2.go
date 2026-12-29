@@ -354,55 +354,74 @@ func apiCustomItemSave(save Obj, quest bool) Obj {
 	}
 }
 
+func apiQuestAssetName(name any) any {
+	s, ok := name.(string)
+	if !ok || !strings.HasSuffix(s, ".assetbundle") {
+		return name
+	}
+	if strings.HasPrefix(s, "quest/") {
+		return s
+	}
+	return "quest/" + s
+}
+
+// apiCustomItemProjection mirrors parseCustomAvatarItem: the stored record with
+// the DTO defaults, plus the Quest asset renames for unityAssetTarget 2.
 func apiCustomItemProjection(record Obj, quest bool) Obj {
-	current := []any{}
-	if arr := AsArr(record["CurrentSaves"]); arr != nil {
-		for _, sv := range arr {
-			if so, ok := sv.(Obj); ok {
-				current = append(current, apiCustomItemSave(so, quest))
-			}
+	result := CloneObj(record)
+	if _, ok := result["CurrentSaves"]; !ok {
+		result["CurrentSaves"] = []any{}
+	}
+	if _, ok := result["Tags"]; !ok {
+		result["Tags"] = []any{}
+	}
+	if _, ok := result["CustomBadgeMetadata"]; !ok {
+		result["CustomBadgeMetadata"] = nil
+	}
+	result["RankingContext"] = nil
+	result["PurchaseInfo"] = nil
+	if !quest {
+		return result
+	}
+	saves, isList := result["CurrentSaves"].([]any)
+	if !isList {
+		return result
+	}
+	projected := make([]any, 0, len(saves))
+	for _, sv := range saves {
+		so, isObj := sv.(Obj)
+		if !isObj {
+			projected = append(projected, sv)
+			continue
 		}
-	}
-	tags := []any{}
-	if arr := AsArr(record["Tags"]); arr != nil {
-		for _, tg := range arr {
-			var tagType int
-			var tagVal string
-			if to, ok := tg.(Obj); ok {
-				tagType = AsInt(to["TagType"], 0)
-				tagVal = PyStr(to["Value"])
-			} else if Truthy(tg) {
-				tagVal = PyStr(tg)
-			}
-			tags = append(tags, Obj{"TagType": tagType, "Value": tagVal})
+		ns := CloneObj(so)
+		ns["UnityAsset"] = apiQuestAssetName(ns["UnityAsset"])
+		ns["UnityAsset2"] = apiQuestAssetName(ns["UnityAsset2"])
+		if v, exists := ns["QuestUnityAssetHash"]; exists && v != nil {
+			ns["UnityAssetHash"] = v
 		}
+		if v, exists := ns["QuestUnityAsset2Hash"]; exists && v != nil {
+			ns["UnityAsset2Hash"] = v
+		}
+		projected = append(projected, ns)
 	}
-	return Obj{
-		"CustomAvatarItemId":     api2StrOrEmpty(record["CustomAvatarItemId"]),
-		"CreatorAccountId":       AsInt(record["CreatorAccountId"], 0),
-		"Name":                   api2StrOrEmpty(record["Name"]),
-		"Description":            api2StrOrEmpty(record["Description"]),
-		"Price":                  AsInt(record["Price"], 0),
-		"Accessibility":          AsInt(record["Accessibility"], 0),
-		"ForceCannotPublish":     Truthy(record["ForceCannotPublish"]),
-		"IsFeatured":             Truthy(record["IsFeatured"]),
-		"IsRecRoomApproved":      Truthy(record["IsRecRoomApproved"]),
-		"BaseAvatarItemId":       api2PyIntOrNil(record["BaseAvatarItemId"]),
-		"BaseAvatarItemColor":    api2StrOrNil(record["BaseAvatarItemColor"]),
-		"DesignFilename":         api2StrOrNil(record["DesignFilename"]),
-		"ThumbnailImageFilename": api2StrOrNil(record["ThumbnailImageFilename"]),
-		"CreatedAt":              api2StrOrEmpty(record["CreatedAt"]),
-		"ModifiedAt":             api2StrOrEmpty(record["ModifiedAt"]),
-		"PreviewOrientation":     AsInt(record["PreviewOrientation"], 0),
-		"RankingContext":         nil,
-		"OutfitType":             AsInt(record["OutfitType"], apiCustomItemOutfitType),
-		"CurrentSaves":           current,
-		"Tags":                   tags,
-		"CustomBadgeMetadata":    nil,
-		"RankedEntityId":         api2StrOrEmpty(record["RankedEntityId"]),
-		"PurchaseInfo":           nil,
-		"PurchaseCurrencyType":   AsInt(record["PurchaseCurrencyType"], 0),
-	}
+	result["CurrentSaves"] = projected
+	return result
+}
+
+func apiCustomItemTokenPriced(record Obj) bool {
+	currency := AsInt(record["PurchaseCurrencyType"], 2)
+	return currency == 2 || currency == 0
+}
+
+func apiSortCustomItems(rows []Obj) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		ci, cj := api2CreatedKey(rows[i]), api2CreatedKey(rows[j])
+		if ci != cj {
+			return ci > cj
+		}
+		return api2StrOrEmpty(rows[i]["CustomAvatarItemId"]) < api2StrOrEmpty(rows[j]["CustomAvatarItemId"])
+	})
 }
 
 func apiItemPriceValid(price any) bool {
@@ -530,7 +549,10 @@ func apiHPostApiCustomAvatarItemsV1(c *Ctx) {
 		"CurrentSaves":           []any{},
 		"Tags":                   []any{},
 		"RankedEntityId":         itemID,
-		"PurchaseCurrencyType":   0,
+		"CustomBadgeMetadata":    nil,
+		"RankingContext":         nil,
+		"PurchaseInfo":           nil,
+		"PurchaseCurrencyType":   2,
 	}
 	WriteRecord(apiCustomItems, itemID, record)
 	apiItemEnvelope(c, apiCustomItemProjection(record, false), true, nil, 200)
@@ -539,11 +561,11 @@ func apiHPostApiCustomAvatarItemsV1(c *Ctx) {
 func apiHGetApiCustomAvatarItemsV1Featured(c *Ctx) {
 	rows := []Obj{}
 	for _, rec := range apiAllCustomItems() {
-		if Truthy(rec["IsFeatured"]) && AsInt(rec["Accessibility"], 0) != 0 {
+		if Truthy(rec["IsFeatured"]) && AsInt(rec["Accessibility"], 0) != 0 && apiCustomItemTokenPriced(rec) {
 			rows = append(rows, rec)
 		}
 	}
-	api2SortCreatedDesc(rows)
+	apiSortCustomItems(rows)
 	if len(rows) > 50 {
 		rows = rows[:50]
 	}
@@ -555,42 +577,57 @@ func apiHGetApiCustomAvatarItemsV1Featured(c *Ctx) {
 }
 
 func apiHGetApiCustomAvatarItemsV1Search(c *Ctx) {
-	searchQuery := Casefold(c.Query("searchQuery"))
-	outfitTypes := map[string]bool{}
+	searchQuery := Casefold(strings.TrimSpace(c.Query("searchQuery")))
+	outfitTypes := map[int]bool{}
 	for _, v := range c.QueryAll("outfitTypes") {
-		if strings.TrimSpace(v) != "" {
-			outfitTypes[v] = true
+		if n, ok := api2ParseInt(strings.TrimSpace(v)); ok {
+			outfitTypes[n] = true
 		}
+	}
+	if searchQuery != "" && outfitTypes[101] && !outfitTypes[105] {
+		outfitTypes[105] = true
 	}
 	skip := api2Skip(c)
 	take := api2Take(c, 50)
 	minPrice, minOK := api2ParseInt(c.Query("minPrice"))
 	maxPrice, maxOK := api2ParseInt(c.Query("maxPrice"))
-	coachPresent := c.HasQuery("includeCoachItems")
-	coachVal := c.Query("includeCoachItems")
+	includeCoach := strings.ToLower(c.Query("includeCoachItems")) != "false"
 	creator, creatorOK := api2ParseInt(c.Query("creatorAccountId"))
 	quest := false
 	if n, ok := api2ParseInt(c.Query("unityAssetTarget")); ok && n == 2 {
 		quest = true
 	}
-	idQuery := strings.ReplaceAll(searchQuery, "-", "")
+	ownedOnly := strings.ToLower(c.Query("isOwned")) == "true"
+	ownedBy := 0
+	if ownedOnly {
+		caller, _, ok := c.Auth()
+		if !ok {
+			c.OK([]any{})
+			return
+		}
+		ownedBy = caller
+	}
+	if take == 0 {
+		c.OK([]any{})
+		return
+	}
 
 	rows := []Obj{}
 	for _, record := range apiAllCustomItems() {
 		if AsInt(record["Accessibility"], 0) == 0 {
 			continue
 		}
+		if !apiCustomItemTokenPriced(record) {
+			continue
+		}
 		owner := AsInt(record["CreatorAccountId"], 0)
-		if coachPresent {
-			isCoach := owner == 1
-			if (api2AsBool(coachVal) && !isCoach) || (!api2AsBool(coachVal) && isCoach) {
-				continue
-			}
+		if !includeCoach && owner == 1 {
+			continue
 		}
 		if creatorOK && owner != creator {
 			continue
 		}
-		if len(outfitTypes) > 0 && !outfitTypes[strconv.Itoa(AsInt(record["OutfitType"], apiCustomItemOutfitType))] {
+		if len(outfitTypes) > 0 && !outfitTypes[AsInt(record["OutfitType"], apiCustomItemOutfitType)] {
 			continue
 		}
 		price := AsInt(record["Price"], 0)
@@ -600,18 +637,22 @@ func apiHGetApiCustomAvatarItemsV1Search(c *Ctx) {
 		if maxOK && price > maxPrice {
 			continue
 		}
+		if ownedOnly {
+			if owner != ownedBy && !econOwnsCustomAvatarItem(ownedBy, record["CustomAvatarItemId"]) {
+				continue
+			}
+		}
 		if searchQuery != "" {
 			name := Casefold(api2StrOrEmpty(record["Name"]))
 			description := Casefold(api2StrOrEmpty(record["Description"]))
 			itemID := Casefold(api2StrOrEmpty(record["CustomAvatarItemId"]))
-			idMatch := idQuery != "" && (itemID == searchQuery || strings.ReplaceAll(itemID, "-", "") == idQuery)
-			if !strings.Contains(name, searchQuery) && !strings.Contains(description, searchQuery) && !idMatch {
+			if !strings.Contains(name, searchQuery) && !strings.Contains(description, searchQuery) && itemID != searchQuery {
 				continue
 			}
 		}
 		rows = append(rows, record)
 	}
-	api2SortCreatedDesc(rows)
+	apiSortCustomItems(rows)
 	out := []any{}
 	for _, row := range api2SliceObjs(rows, skip, take) {
 		out = append(out, apiCustomItemProjection(row, quest))
@@ -622,11 +663,11 @@ func apiHGetApiCustomAvatarItemsV1Search(c *Ctx) {
 func apiHGetApiCustomAvatarItemsV1Hot(c *Ctx) {
 	rows := []Obj{}
 	for _, rec := range apiAllCustomItems() {
-		if AsInt(rec["Accessibility"], 0) != 0 {
+		if AsInt(rec["Accessibility"], 0) != 0 && apiCustomItemTokenPriced(rec) {
 			rows = append(rows, rec)
 		}
 	}
-	api2SortCreatedDesc(rows)
+	apiSortCustomItems(rows)
 	if len(rows) > 50 {
 		rows = rows[:50]
 	}
@@ -637,8 +678,25 @@ func apiHGetApiCustomAvatarItemsV1Hot(c *Ctx) {
 	c.OK(out)
 }
 
+func apiCustomItemByIDInsensitive(id string) Obj {
+	record := ReadRecord(apiCustomItems, id)
+	if record == nil {
+		wanted := Casefold(id)
+		for _, rec := range IterRecords(apiCustomItems) {
+			if rec != nil && Casefold(api2StrOrEmpty(rec["CustomAvatarItemId"])) == wanted {
+				record = rec
+				break
+			}
+		}
+	}
+	if record == nil {
+		record = StoreCustomItem(id)
+	}
+	return record
+}
+
 func apiHPostApiCustomAvatarItemsV1Bulk(c *Ctx) {
-	authID, _, ok := c.Auth()
+	authID, authClaims, ok := c.Auth()
 	if !ok {
 		c.Unauthorized()
 		return
@@ -657,16 +715,14 @@ func apiHPostApiCustomAvatarItemsV1Bulk(c *Ctx) {
 		c.OK([]any{})
 		return
 	}
+	staff := api2Staff(authClaims)
 	result := []any{}
 	for _, requested := range ids {
-		record := ReadRecord(apiCustomItems, requested)
-		if record == nil {
-			record = StoreCustomItem(requested)
-		}
+		record := apiCustomItemByIDInsensitive(requested)
 		if record == nil {
 			continue
 		}
-		if AsInt(record["Accessibility"], 0) == 0 && AsInt(record["CreatorAccountId"], 0) != authID {
+		if AsInt(record["Accessibility"], 0) == 0 && AsInt(record["CreatorAccountId"], 0) != authID && !staff {
 			continue
 		}
 		result = append(result, apiCustomItemProjection(record, quest))
@@ -677,14 +733,18 @@ func apiHPostApiCustomAvatarItemsV1Bulk(c *Ctx) {
 func apiHGetApiCustomAvatarItemsV2FromCreatorByAccountId(c *Ctx) {
 	accountID := c.ParamInt("accountId")
 	caller, callerOK, _, _ := api2Caller(c)
+	includeUnpublished := callerOK && caller == accountID
 	rows := []Obj{}
 	for _, rec := range apiAllCustomItems() {
 		if AsInt(rec["CreatorAccountId"], 0) == accountID &&
-			(AsInt(rec["Accessibility"], 0) != 0 || (callerOK && caller == accountID)) {
+			(AsInt(rec["Accessibility"], 0) != 0 || includeUnpublished) {
 			rows = append(rows, rec)
 		}
 	}
-	api2SortCreatedDesc(rows)
+	apiSortCustomItems(rows)
+	if len(rows) > 1000 {
+		rows = rows[:1000]
+	}
 	values := []any{}
 	for _, row := range rows {
 		values = append(values, apiCustomItemProjection(row, false))
