@@ -1,11 +1,13 @@
 package main
 
-// Tachyon for the stock 2025 client (20250718.01): LiteNetLib 1.x transport
-// (ProtocolId 13) with the plaintext 0x11 marker, then the NGO approval.
-// Room scoping and id handling follow the MIT-licensed Tachyon server
-// (Copyright (c) 2026 djdevin). Voice only; no 2026 encryption or gameplay.
+// Tachyon for the stock 2025 client (20250718.01) and, when voicekeys.json
+// exists, the 2026 client (20260323.14). LiteNetLib 1.x transport
+// (ProtocolId 13) with the plaintext 0x11 marker or the 2026 Rabbit-encrypted
+// 0x2A marker, then the NGO approval. Room scoping and id handling follow the
+// MIT-licensed Tachyon server (Copyright (c) 2026 djdevin). Voice only.
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -29,6 +31,7 @@ const (
 	tachyonPropShutdownOk     = 13
 
 	tachyonPlaintextTrailer = 0x11
+	tachyonEncryptedTrailer = 0x2A
 	tachyonSynMagic         = 13
 )
 
@@ -102,8 +105,15 @@ type tachyonPeer struct {
 	room        int
 	msgVersions []msgVersion
 
+	// 2026 encrypted session (nil/zero for 2025 peers).
+	v2026     bool
+	key       []byte // transport key CKA XOR B; Rabbit uses the first 16 bytes
+	encrypted bool   // set on the first encrypted inbound datagram
+
 	dissID      uint16
 	clientState []byte // last Dissonance ClientState, replayed to joiners
+	voiceName   string // 2026 handshake identity
+	voiceCodec  []byte
 }
 
 type tachyonState struct {
@@ -150,13 +160,37 @@ func tachyonPresenceRoom(account string) int {
 // handleTachyon consumes LiteNetLib datagrams. It returns false when the
 // packet is not Tachyon, so the Hello/Voice protocol can see it.
 func (s *voiceServer) handleTachyon(addr *net.UDPAddr, packet []byte) bool {
-	if len(packet) < 2 || packet[len(packet)-1] != tachyonPlaintextTrailer {
+	n := len(packet)
+	if n < 2 {
 		return false
 	}
-	body := packet[:len(packet)-1]
+	marker := packet[n-1]
+	if marker != tachyonPlaintextTrailer && marker != tachyonEncryptedTrailer {
+		return false
+	}
 
 	s.tachyonMu.Lock()
 	defer s.tachyonMu.Unlock()
+
+	var body []byte
+	if marker == tachyonEncryptedTrailer {
+		if n <= 9 {
+			return true
+		}
+		peer := s.tachyon.peers[addr.String()]
+		if peer == nil || len(peer.key) < 16 {
+			return true // encrypted datagram before the session key exists
+		}
+		data := append([]byte(nil), packet[:n-9]...)
+		rabbitTransform(data, peer.key, packet[n-9:n-1])
+		if data[0]&0x1F >= 18 {
+			return true // wrong key or garbage
+		}
+		peer.encrypted = true
+		body = data
+	} else {
+		body = packet[:n-1]
+	}
 
 	if body[0]&0x1F == tachyonPropConnectRequest {
 		if len(body) < 18 || binary.LittleEndian.Uint32(body[1:]) != tachyonSynMagic {
@@ -227,8 +261,20 @@ func (s *voiceServer) tachyonPacket(peer *tachyonPeer, body []byte, depth int) {
 	}
 }
 
-// tachyonWrite appends the plaintext marker. It never modifies b's backing array.
+// tachyonWrite appends the plaintext 0x11 marker, or once an encrypted
+// inbound datagram arrived, the 8-byte IV and 0x2A marker. It never modifies
+// b's backing array.
 func (s *voiceServer) tachyonWrite(peer *tachyonPeer, b []byte) {
+	if peer.encrypted && len(peer.key) >= 16 {
+		out := make([]byte, len(b)+9)
+		copy(out, b)
+		iv := out[len(b) : len(b)+8]
+		_, _ = rand.Read(iv)
+		rabbitTransform(out[:len(b)], peer.key, iv)
+		out[len(b)+8] = tachyonEncryptedTrailer
+		_, _ = s.conn.WriteToUDP(out, peer.addr)
+		return
+	}
 	out := append(append(make([]byte, 0, len(b)+1), b...), tachyonPlaintextTrailer)
 	_, _ = s.conn.WriteToUDP(out, peer.addr)
 }
@@ -493,7 +539,28 @@ func (s *voiceServer) tachyonApprove(peer *tachyonPeer, payload []byte) {
 	if approvedIdx < 0 {
 		return
 	}
-	peer.account = connectionAccountID(payload)
+	var encryptedKey []byte
+	if handshake := voice2026HandshakeJSON(payload); handshake != nil && voiceKeys != nil {
+		auth, err := decryptVoice2026(voiceKeys, string(handshake))
+		if err != nil {
+			if s.cfg.LogPackets {
+				fmt.Printf("[tachyon] 2026 handshake not decryptable: %v\n", err)
+			}
+		} else {
+			claims := DecodeJWT(auth.token)
+			if claims == nil || AsIntLoose(claims["sub"], 0) != atoiSafe(auth.account) {
+				s.tachyonKick(peer, "invalid access token")
+				return
+			}
+			peer.v2026 = true
+			peer.key = append([]byte(nil), auth.key[:]...)
+			peer.account = auth.account
+			encryptedKey = auth.encryptedKey
+		}
+	}
+	if !peer.v2026 {
+		peer.account = connectionAccountID(payload)
+	}
 	peer.msgVersions = versions
 	peer.approved = true
 
@@ -512,7 +579,11 @@ func (s *voiceServer) tachyonApprove(peer *tachyonPeer, payload []byte) {
 	}
 
 	header := payload[:versionHeaderLen(payload)]
-	s.tachyonSendReliable(peer, buildApprovedBatch(header, approvedIdx, uint64(peer.peerID)+1, s.tachyonTick()))
+	if peer.v2026 {
+		s.tachyonSendReliable(peer, buildApprovedBatch2026(header, approvedIdx, uint64(peer.peerID)+1, s.tachyonTick(), encryptedKey))
+	} else {
+		s.tachyonSendReliable(peer, buildApprovedBatch(header, approvedIdx, uint64(peer.peerID)+1, s.tachyonTick()))
+	}
 	fmt.Printf("[netcode] peer %d approved: account=%q room=%d\n", peer.peerID, peer.account, peer.room)
 }
 
@@ -523,6 +594,7 @@ func (s *voiceServer) tachyonRemove(peer *tachyonPeer, why string) {
 		return
 	}
 	delete(s.tachyon.peers, peer.addr.String())
+	peer.key = nil
 	s.dissRemove(peer)
 	empty := true
 	for _, p := range s.tachyon.peers {
